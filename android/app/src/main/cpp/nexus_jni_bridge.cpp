@@ -4,6 +4,7 @@
 #include "nexus/net/game_client.hpp"
 
 #include <cmath>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -43,7 +44,7 @@ std::string buildUiSnapshotJson(const nexus::client::GameClient& cli) {
     theme["secondary"] = JsonValue(cli.uiState().theme().secondaryColor);
     theme["accent"] = JsonValue(cli.uiState().theme().accentColor);
     theme["surface"] = JsonValue(cli.uiState().theme().surfaceColor);
-    theme["corner_radius_dp"] = JsonValue(cli.uiState().theme().cornerRadiusDp);
+    theme["corner_radius_dp"] = JsonValue(static_cast<double>(cli.uiState().theme().cornerRadiusDp));
     root["theme"] = JsonValue(std::move(theme));
 
     JsonValue::Object hud;
@@ -60,7 +61,7 @@ std::string buildUiSnapshotJson(const nexus::client::GameClient& cli) {
         JsonValue::Object ctx;
         ctx["target_id"] = JsonValue(static_cast<double>(top.targetId));
         ctx["target_name"] = JsonValue(top.targetName);
-        ctx["distance_m"] = JsonValue(top.distanceMeters);
+        ctx["distance_m"] = JsonValue(static_cast<double>(top.distanceMeters));
         ctx["primary_action_id"] = JsonValue(top.availableActions.front().actionId);
         ctx["primary_action_label"] = JsonValue(top.availableActions.front().label);
         ctx["action_count"] = JsonValue(static_cast<double>(top.availableActions.size()));
@@ -72,7 +73,7 @@ std::string buildUiSnapshotJson(const nexus::client::GameClient& cli) {
     radial["open"] = JsonValue(cli.radialMenu().isOpen());
     radial["title"] = JsonValue(cli.radialMenu().activeMenuTitle());
     radial["highlighted_index"] = JsonValue(static_cast<double>(cli.radialMenu().highlightedIndex()));
-    radial["deadzone_ratio"] = JsonValue(cli.radialMenu().deadzoneRatio());
+    radial["deadzone_ratio"] = JsonValue(static_cast<double>(cli.radialMenu().deadzoneRatio()));
     JsonValue::Array slicesArr;
     for (const auto& s : cli.radialMenu().activeSlices()) {
         JsonValue::Object sObj;
@@ -82,8 +83,8 @@ std::string buildUiSnapshotJson(const nexus::client::GameClient& cli) {
         sObj["accent_color"] = JsonValue(s.accentColor);
         sObj["enabled"] = JsonValue(s.enabled);
         sObj["is_submenu"] = JsonValue(s.isSubmenu);
-        sObj["start_deg"] = JsonValue(s.startAngleDeg);
-        sObj["end_deg"] = JsonValue(s.endAngleDeg);
+        sObj["start_deg"] = JsonValue(static_cast<double>(s.startAngleDeg));
+        sObj["end_deg"] = JsonValue(static_cast<double>(s.endAngleDeg));
         slicesArr.push_back(JsonValue(std::move(sObj)));
     }
     radial["slices"] = JsonValue(std::move(slicesArr));

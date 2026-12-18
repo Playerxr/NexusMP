@@ -45,7 +45,7 @@ jobs:
           fi
 
       - name: "Configurer JDK 17"
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
@@ -94,7 +94,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist/android-client/native-libs dist/android-client/test-reports
-          find android/app/build/intermediates/cxx -name "libnexus_android.so" -exec cp --parents {} dist/android-client/native-libs/ \;
+          find android/app/build/intermediates -name "libnexus_android.so" -exec cp --parents {} dist/android-client/native-libs/ \;
           SO_LIST=$(find dist/android-client/native-libs -name "libnexus_android.so")
           echo "Bibliothèques libnexus_android.so compilées :"
           echo "${SO_LIST}"

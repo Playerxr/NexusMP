@@ -10,6 +10,7 @@
 #include <vector>
 
 struct lua_State;
+struct lua_Debug;
 
 namespace nexus::scripting {
 
@@ -61,7 +62,7 @@ private:
     void registerNexusBindings();
     void armInstructionQuota();
 
-    static void instructionQuotaHook(lua_State* L, struct lua_Debug* ar);
+    static void instructionQuotaHook(lua_State* L, lua_Debug* ar);
 
     // Lua C callbacks
     static ScriptRuntime* getSelf(lua_State* L);

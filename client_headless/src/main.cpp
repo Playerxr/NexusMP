@@ -65,7 +65,7 @@ int main() {
     serverVice.world().setState(vehicleId, "engine", "off");
 
     // Resend snapshot via a small movement sync
-    mobileClient.sendLocalMovement({1.0f, 1.0f, 0.0f}, {0.8f, 0.2f, 0.0f}, 0.05f);
+    mobileClient.sendLocalMovement({1.0f, 1.0f, 0.0f}, {0.8f, 0.2f, 0.0f}, 0.25f);
     // Force snapshot update by spawning a building
     const auto shopId = serverVice.spawnWorldEntity(
         core::EntityType::Building, "shop", "Vice Ocean Mart", {-1.0f, 1.5f, 0.0f});
