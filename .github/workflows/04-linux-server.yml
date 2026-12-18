@@ -1,0 +1,129 @@
+name: "04 - Build Serveur Linux"
+
+on:
+  pull_request:
+    branches: [main, develop]
+  push:
+    branches: [main, develop]
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-server-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build-linux-server:
+    name: "Compilation Serveur Dédié Linux (${{ startsWith(github.ref, 'refs/tags/') && 'Stable Release' || 'Dev' }})"
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    outputs:
+      artifact_name: ${{ steps.meta.outputs.artifact_name }}
+
+    steps:
+      - name: "Récupérer le dépôt Git"
+        uses: actions/checkout@v4
+
+      - name: "Déterminer le profil de build (Dev vs Tag Stable)"
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "build_type=Release" >> "$GITHUB_OUTPUT"
+            echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "retention=30" >> "$GITHUB_OUTPUT"
+            echo "artifact_name=nexus-server-linux-x86_64-${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "build_type=Debug" >> "$GITHUB_OUTPUT"
+            echo "version=dev-${GITHUB_SHA::8}" >> "$GITHUB_OUTPUT"
+            echo "retention=7" >> "$GITHUB_OUTPUT"
+            echo "artifact_name=nexus-server-linux-x86_64-dev-${GITHUB_SHA::8}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: "Vérifier et installer les dépendances Linux"
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build
+          g++ --version | head -n 1
+          cmake --version | head -n 1
+          test -f profiles/vice_miami_rp.json
+          test -f profiles/metro_state_tactical.json
+          test -f resources/core_vehicles/server.lua
+          test -f resources/core_roleplay/server.lua
+
+      - name: "Configurer et compiler le serveur Linux"
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-server -G Ninja \
+            -DCMAKE_BUILD_TYPE="${{ steps.meta.outputs.build_type }}" \
+            -DNEXUS_BUILD_EXECUTABLES=ON \
+            -DCMAKE_CXX_FLAGS="-Wall -Wextra"
+          cmake --build build-server --target nexus_server nexus_tests -j"$(nproc)"
+          ldd build-server/nexus_server
+
+      - name: "Exécuter les tests serveur et smoke tests sur les profils"
+        shell: bash
+        run: |
+          set -euo pipefail
+          ctest --test-dir build-server --output-on-failure
+          ./build-server/nexus_server --profile profiles/vice_miami_rp.json --resources resources --port 0 --ticks 5
+          ./build-server/nexus_server --profile profiles/metro_state_tactical.json --resources resources --port 0 --ticks 5
+
+      - name: "Empaqueter le bundle serveur déployable (.tar.gz + SHA-256)"
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="dist/server-stage/nexus-server-${{ steps.meta.outputs.version }}"
+          mkdir -p "${STAGE}" dist/linux-server
+          cp build-server/nexus_server "${STAGE}/"
+          cp -r profiles resources "${STAGE}/"
+          cp README.md docs/PROFILE_SPEC.md "${STAGE}/"
+          tar -czf "dist/linux-server/nexus-server-linux-x86_64-${{ steps.meta.outputs.version }}.tar.gz" \
+            -C dist/server-stage "nexus-server-${{ steps.meta.outputs.version }}"
+          (cd dist/linux-server && sha256sum *.tar.gz > SHA256SUMS.txt)
+          cat dist/linux-server/SHA256SUMS.txt
+
+      - name: "Archiver le serveur Linux en artefact GitHub"
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.artifact_name }}
+          path: dist/linux-server/
+          retention-days: ${{ steps.meta.outputs.retention }}
+          if-no-files-found: error
+
+  publish-server-release:
+    name: "Publier le serveur Linux dans GitHub Release (Tag stable)"
+    needs: build-linux-server
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: "Télécharger l'artefact serveur Linux"
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build-linux-server.outputs.artifact_name }}
+          path: release-server
+
+      - name: "Attacher le bundle serveur à la GitHub Release"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" release-server/* --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" release-server/* \
+              --title "NEXUS-MP ${GITHUB_REF_NAME}" \
+              --generate-notes || gh release upload "${GITHUB_REF_NAME}" release-server/* --clobber
+          fi

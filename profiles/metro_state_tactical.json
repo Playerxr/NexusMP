@@ -1,0 +1,169 @@
+{
+  "schema_version": "1.0.0",
+  "profile_version": "2.0.0",
+  "identity": {
+    "server_id": "metro_state_tactical",
+    "name": "Metro State Hardcore RP",
+    "tagline": "Immersion réaliste sans minimap, économie stricte & protocole tactique",
+    "logo_asset": "ui/logos/metro_shield.ktx2",
+    "locale": "fr-FR"
+  },
+  "theme": {
+    "primary_color": "#F59E0B",
+    "secondary_color": "#64748B",
+    "accent_color": "#38BDF8",
+    "surface_color": "#0F172AE6",
+    "text_color": "#E2E8F0",
+    "danger_color": "#EF4444",
+    "success_color": "#22C55E",
+    "heading_font": "Rajdhani-Bold",
+    "body_font": "RobotoCondensed-Regular",
+    "ui_scale": 0.95,
+    "corner_radius_dp": 6.0
+  },
+  "hud": {
+    "minimap": { "enabled": false, "anchor": "top_left" },
+    "status_bars": { "enabled": true, "anchor": "bottom_left" },
+    "economy": { "enabled": false, "anchor": "top_right" },
+    "voice_indicator": { "enabled": true, "anchor": "bottom_right" },
+    "speedometer": { "enabled": true, "anchor": "bottom_right" },
+    "contextual_prompt": { "enabled": true, "anchor": "bottom_center" }
+  },
+  "features": {
+    "inventory": true,
+    "phone": true,
+    "jobs_menu": false,
+    "vehicles_menu": true,
+    "animations_menu": true,
+    "radial_menu": true,
+    "contextual_interactions": true,
+    "player_trading": false,
+    "notifications": true
+  },
+  "gameplay": {
+    "max_walk_speed_mps": 1.9,
+    "max_sprint_speed_mps": 5.4,
+    "interaction_radius_m": 3.0,
+    "friendly_fire": true,
+    "starting_cash": 400
+  },
+  "default_role": "resident",
+  "roles": [
+    {
+      "name": "resident",
+      "inherits": [],
+      "allow": [
+        "vehicle.inspect",
+        "vehicle.lock",
+        "vehicle.drive",
+        "player.greet",
+        "building.enter"
+      ],
+      "deny": []
+    },
+    {
+      "name": "marshal",
+      "inherits": ["resident"],
+      "allow": ["police.*"],
+      "deny": []
+    }
+  ],
+  "actions": [
+    {
+      "id": "vehicle.inspect",
+      "label": "Contrôle visuel plaque/état",
+      "icon": "ic_plate_check",
+      "category": "vehicle",
+      "target_type": "vehicle",
+      "client_event": "onClientVehicleInspect",
+      "permission": "vehicle.inspect",
+      "server_function": "core_vehicles:inspectVehicle",
+      "visual_feedback": "tactical_amber_outline",
+      "max_distance_m": 2.8
+    },
+    {
+      "id": "vehicle.toggle_lock",
+      "label": "Serrure mécanique",
+      "icon": "ic_key",
+      "category": "vehicle",
+      "target_type": "vehicle",
+      "client_event": "onClientVehicleToggleLock",
+      "permission": "vehicle.lock",
+      "requires_ownership": true,
+      "override_permission": "police.master_key",
+      "server_function": "core_vehicles:toggleLock",
+      "visual_feedback": "mechanical_lock_click",
+      "max_distance_m": 2.2
+    },
+    {
+      "id": "vehicle.drive",
+      "label": "Prendre le volant",
+      "icon": "ic_wheel",
+      "category": "vehicle",
+      "target_type": "vehicle",
+      "client_event": "onClientVehicleDrive",
+      "permission": "vehicle.drive",
+      "required_states": { "locked": "false" },
+      "server_function": "core_vehicles:driveVehicle",
+      "visual_feedback": "ignition_heavy",
+      "max_distance_m": 2.2
+    },
+    {
+      "id": "player.greet",
+      "label": "Signe de tête",
+      "icon": "ic_nod",
+      "category": "social",
+      "target_type": "player",
+      "client_event": "onClientPlayerGreet",
+      "permission": "player.greet",
+      "server_function": "core_roleplay:greetPlayer",
+      "visual_feedback": "subtle_nod",
+      "max_distance_m": 2.5
+    },
+    {
+      "id": "police.cuff_player",
+      "label": "Entraver (Marshal)",
+      "icon": "ic_cuffs_tac",
+      "category": "police",
+      "target_type": "player",
+      "client_event": "onClientPoliceCuff",
+      "permission": "police.cuff",
+      "server_function": "core_roleplay:toggleCuff",
+      "visual_feedback": "tactical_alert_amber",
+      "max_distance_m": 2.0
+    },
+    {
+      "id": "building.enter",
+      "label": "Franchir l'accès",
+      "icon": "ic_door_tac",
+      "category": "building",
+      "target_type": "building",
+      "client_event": "onClientBuildingEnter",
+      "permission": "building.enter",
+      "required_states": { "open": "true" },
+      "server_function": "core_roleplay:enterBuilding",
+      "visual_feedback": "fade_cut_dark",
+      "max_distance_m": 2.5
+    }
+  ],
+  "radial_menus": [
+    {
+      "id": "quick_hub",
+      "title": "Actions Tactiques",
+      "center_x": 0.80,
+      "center_y": 0.68,
+      "deadzone_ratio": 0.25,
+      "ring_color": "#F59E0B",
+      "slices": [
+        { "id": "t_insp", "label": "Contrôler", "icon": "ic_plate_check", "action_id": "vehicle.inspect" },
+        { "id": "t_lock", "label": "Serrure", "icon": "ic_key", "action_id": "vehicle.toggle_lock" },
+        { "id": "t_cuff", "label": "Entraver", "icon": "ic_cuffs_tac", "action_id": "police.cuff_player" }
+      ]
+    }
+  ],
+  "commands": {},
+  "allowed_resources": [
+    { "name": "core_vehicles", "version": "1.0.0", "required": true },
+    { "name": "core_roleplay", "version": "1.0.0", "required": true }
+  ]
+}

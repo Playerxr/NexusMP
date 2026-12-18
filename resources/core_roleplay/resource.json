@@ -1,0 +1,8 @@
+{
+  "name": "core_roleplay",
+  "version": "1.0.0",
+  "description": "Interactions Roleplay entre joueurs, commerces, bâtiments et interventions forces de l'ordre",
+  "dependencies": ["core_vehicles"],
+  "server_scripts": ["server.lua"],
+  "client_scripts": ["client.lua"]
+}

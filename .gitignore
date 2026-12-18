@@ -1,0 +1,35 @@
+# Build outputs
+build/
+build-*/
+dist/
+.gradle/
+android/.gradle/
+android/app/build/
+android/build/
+android/app/.cxx/
+*.o
+*.obj
+*.exe
+*.so
+*.dll
+*.a
+*.lib
+*.apk
+*.aab
+*.tar.gz
+.DS_Store
+
+# Security: NEVER commit private keys, keystores, certificates, or credentials
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+*.crt
+*.cer
+.env
+.env.*
+secrets/
+android/local.properties
+google-services.json

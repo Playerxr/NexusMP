@@ -1,0 +1,97 @@
+name: "01 - Build Moteur C++"
+
+on:
+  pull_request:
+    branches: [main, develop]
+  push:
+    branches: [main, develop]
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cpp-engine-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build-cpp-engine:
+    name: "Compilation C++20 (${{ startsWith(github.ref, 'refs/tags/') && 'Stable Release' || 'Dev' }})"
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: "Récupérer le dépôt Git"
+        uses: actions/checkout@v4
+
+      - name: "Déterminer le profil de build (Dev vs Tag Stable)"
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "build_type=Release" >> "$GITHUB_OUTPUT"
+            echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "retention=30" >> "$GITHUB_OUTPUT"
+          else
+            echo "build_type=Debug" >> "$GITHUB_OUTPUT"
+            echo "version=dev-${GITHUB_SHA::8}" >> "$GITHUB_OUTPUT"
+            echo "retention=7" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: "Vérifier et installer les dépendances C++ / CMake"
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build
+          echo "=== Versions vérifiées ==="
+          g++ --version | head -n 1
+          cmake --version | head -n 1
+          ninja --version
+          test -f third_party/lua54/lua.h || { echo "::error::Sources Lua 5.4 manquantes"; exit 1; }
+          df -h .
+
+      - name: "Configurer CMake (Moteur C++20)"
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-engine -G Ninja \
+            -DCMAKE_BUILD_TYPE="${{ steps.meta.outputs.build_type }}" \
+            -DNEXUS_BUILD_EXECUTABLES=ON \
+            -DCMAKE_CXX_FLAGS="-Wall -Wextra"
+
+      - name: "Compiler les bibliothèques du moteur C++ et le simulateur"
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --build build-engine --target lua54 nexus_core nexus_config nexus_scripting nexus_ui nexus_net nexus_client_sim nexus_tests -j"$(nproc)"
+
+      - name: "Exécuter les tests unitaires et la simulation bout-en-bout"
+        shell: bash
+        run: |
+          set -euo pipefail
+          ctest --test-dir build-engine --output-on-failure
+          ./build-engine/nexus_client_sim
+
+      - name: "Préparer les artefacts du moteur C++"
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/cpp-engine/lib dist/cpp-engine/bin dist/cpp-engine/include
+          cp build-engine/liblua54.a build-engine/libnexus_*.a dist/cpp-engine/lib/
+          cp build-engine/nexus_client_sim dist/cpp-engine/bin/
+          for mod in core config scripting ui net; do
+            cp -r "engine/${mod}/include/nexus" dist/cpp-engine/include/
+          done
+          (cd dist/cpp-engine && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt)
+          cat dist/cpp-engine/SHA256SUMS.txt
+
+      - name: "Archiver les artefacts GitHub (Moteur C++)"
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexus-cpp-engine-linux-${{ steps.meta.outputs.version }}
+          path: dist/cpp-engine/
+          retention-days: ${{ steps.meta.outputs.retention }}
+          if-no-files-found: error

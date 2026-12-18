@@ -1,0 +1,277 @@
+{
+  "schema_version": "1.0.0",
+  "profile_version": "1.2.0",
+  "identity": {
+    "server_id": "vice_miami_rp",
+    "name": "Vice Miami Roleplay",
+    "tagline": "Néon, palmiers & interactions RP fluides 100% tactiles",
+    "logo_asset": "ui/logos/vice_miami_crest.ktx2",
+    "locale": "fr-FR"
+  },
+  "theme": {
+    "primary_color": "#00E5FF",
+    "secondary_color": "#FF2A85",
+    "accent_color": "#FFC400",
+    "surface_color": "#101524CC",
+    "text_color": "#F8FAFC",
+    "danger_color": "#FF3B5C",
+    "success_color": "#00E676",
+    "heading_font": "Sora-ExtraBold",
+    "body_font": "PlusJakartaSans-Medium",
+    "ui_scale": 1.05,
+    "corner_radius_dp": 16.0
+  },
+  "hud": {
+    "minimap": { "enabled": true, "anchor": "top_left" },
+    "status_bars": { "enabled": true, "anchor": "top_left" },
+    "economy": { "enabled": true, "anchor": "top_right" },
+    "voice_indicator": { "enabled": true, "anchor": "bottom_right" },
+    "speedometer": { "enabled": true, "anchor": "bottom_center" },
+    "contextual_prompt": { "enabled": true, "anchor": "bottom_right" }
+  },
+  "features": {
+    "inventory": true,
+    "phone": true,
+    "jobs_menu": true,
+    "vehicles_menu": true,
+    "animations_menu": true,
+    "radial_menu": true,
+    "contextual_interactions": true,
+    "player_trading": true,
+    "notifications": true
+  },
+  "gameplay": {
+    "max_walk_speed_mps": 2.4,
+    "max_sprint_speed_mps": 6.8,
+    "interaction_radius_m": 5.5,
+    "friendly_fire": false,
+    "starting_cash": 2500
+  },
+  "default_role": "civilian",
+  "roles": [
+    {
+      "name": "civilian",
+      "inherits": [],
+      "allow": [
+        "vehicle.inspect",
+        "vehicle.enter",
+        "vehicle.drive",
+        "vehicle.door",
+        "vehicle.lock",
+        "player.greet",
+        "player.trade",
+        "building.enter",
+        "building.buy",
+        "building.inspect",
+        "self.emote"
+      ],
+      "deny": []
+    },
+    {
+      "name": "police",
+      "inherits": ["civilian"],
+      "allow": [
+        "police.*"
+      ],
+      "deny": []
+    },
+    {
+      "name": "suspended_driver",
+      "inherits": ["civilian"],
+      "allow": [],
+      "deny": ["vehicle.drive"]
+    }
+  ],
+  "actions": [
+    {
+      "id": "vehicle.inspect",
+      "label": "Inspecter le véhicule",
+      "icon": "ic_search_car",
+      "category": "vehicle",
+      "target_type": "vehicle",
+      "client_event": "onClientVehicleInspect",
+      "permission": "vehicle.inspect",
+      "server_function": "core_vehicles:inspectVehicle",
+      "visual_feedback": "neon_cyan_scan",
+      "max_distance_m": 4.5
+    },
+    {
+      "id": "vehicle.toggle_lock",
+      "label": "Verrouiller / Déverrouiller",
+      "icon": "ic_key_fob",
+      "category": "vehicle",
+      "target_type": "vehicle",
+      "client_event": "onClientVehicleToggleLock",
+      "permission": "vehicle.lock",
+      "requires_ownership": true,
+      "override_permission": "police.master_key",
+      "server_function": "core_vehicles:toggleLock",
+      "visual_feedback": "headlight_double_blink",
+      "max_distance_m": 5.0
+    },
+    {
+      "id": "vehicle.open_door",
+      "label": "Ouvrir / Fermer la porte",
+      "icon": "ic_car_door",
+      "category": "vehicle",
+      "target_type": "vehicle",
+      "client_event": "onClientVehicleDoor",
+      "permission": "vehicle.door",
+      "required_states": { "locked": "false" },
+      "server_function": "core_vehicles:toggleDoor",
+      "visual_feedback": "door_latch_haptic",
+      "max_distance_m": 3.2
+    },
+    {
+      "id": "vehicle.enter_passenger",
+      "label": "Entrer dans le véhicule",
+      "icon": "ic_seat",
+      "category": "vehicle",
+      "target_type": "vehicle",
+      "client_event": "onClientVehicleEnter",
+      "permission": "vehicle.enter",
+      "required_states": { "locked": "false" },
+      "server_function": "core_vehicles:enterPassenger",
+      "visual_feedback": "camera_transition_interior",
+      "max_distance_m": 3.2
+    },
+    {
+      "id": "vehicle.drive",
+      "label": "Conduire",
+      "icon": "ic_steering",
+      "category": "vehicle",
+      "target_type": "vehicle",
+      "client_event": "onClientVehicleDrive",
+      "permission": "vehicle.drive",
+      "required_states": { "locked": "false" },
+      "server_function": "core_vehicles:driveVehicle",
+      "visual_feedback": "engine_ignition_rumble",
+      "max_distance_m": 3.2
+    },
+    {
+      "id": "player.greet",
+      "label": "Saluer",
+      "icon": "ic_wave_hand",
+      "category": "social",
+      "target_type": "player",
+      "client_event": "onClientPlayerGreet",
+      "permission": "player.greet",
+      "server_function": "core_roleplay:greetPlayer",
+      "visual_feedback": "emote_wave_neon",
+      "max_distance_m": 4.0
+    },
+    {
+      "id": "player.trade",
+      "label": "Proposer un échange",
+      "icon": "ic_exchange",
+      "category": "social",
+      "target_type": "player",
+      "client_event": "onClientPlayerTrade",
+      "permission": "player.trade",
+      "forbidden_states": { "cuffed": "true" },
+      "server_function": "core_roleplay:offerTrade",
+      "visual_feedback": "toast_trade_request",
+      "max_distance_m": 3.0
+    },
+    {
+      "id": "police.cuff_player",
+      "label": "Menotter / Démenotter",
+      "icon": "ic_handcuffs",
+      "category": "police",
+      "target_type": "player",
+      "client_event": "onClientPoliceCuff",
+      "permission": "police.cuff",
+      "server_function": "core_roleplay:toggleCuff",
+      "visual_feedback": "metallic_cuff_flash",
+      "max_distance_m": 2.5
+    },
+    {
+      "id": "building.enter",
+      "label": "Entrer dans le bâtiment",
+      "icon": "ic_door_open",
+      "category": "building",
+      "target_type": "building",
+      "client_event": "onClientBuildingEnter",
+      "permission": "building.enter",
+      "required_states": { "open": "true" },
+      "server_function": "core_roleplay:enterBuilding",
+      "visual_feedback": "fade_interior_portal",
+      "max_distance_m": 4.0
+    },
+    {
+      "id": "building.buy",
+      "label": "Acheter / Consulter catalogue",
+      "icon": "ic_shopping_bag",
+      "category": "building",
+      "target_type": "building",
+      "client_event": "onClientBuildingShop",
+      "permission": "building.buy",
+      "required_states": { "open": "true" },
+      "server_function": "core_roleplay:buyItem",
+      "visual_feedback": "cash_register_chime",
+      "max_distance_m": 4.0
+    },
+    {
+      "id": "self.wave_anim",
+      "label": "Animation Salut",
+      "icon": "ic_anim",
+      "category": "self",
+      "target_type": "unknown",
+      "client_event": "onClientSelfEmote",
+      "permission": "self.emote",
+      "server_function": "core_roleplay:playSelfEmote",
+      "visual_feedback": "anim_play_wave",
+      "max_distance_m": 1.0
+    }
+  ],
+  "radial_menus": [
+    {
+      "id": "quick_hub",
+      "title": "Menu Rapide Vice RP",
+      "center_x": 0.78,
+      "center_y": 0.64,
+      "deadzone_ratio": 0.22,
+      "ring_color": "#00E5FF",
+      "slices": [
+        { "id": "s_veh", "label": "Véhicule", "icon": "ic_car", "submenu_id": "vehicle_submenu", "accent_color": "#00E5FF" },
+        { "id": "s_soc", "label": "Citoyen", "icon": "ic_users", "submenu_id": "social_submenu", "accent_color": "#FF2A85" },
+        { "id": "s_anim", "label": "Saluer", "icon": "ic_anim", "action_id": "self.wave_anim", "accent_color": "#FFC400" }
+      ]
+    },
+    {
+      "id": "vehicle_submenu",
+      "title": "Actions Véhicule",
+      "center_x": 0.78,
+      "center_y": 0.64,
+      "deadzone_ratio": 0.22,
+      "ring_color": "#00E5FF",
+      "slices": [
+        { "id": "v_lock", "label": "Clés", "icon": "ic_key_fob", "action_id": "vehicle.toggle_lock" },
+        { "id": "v_door", "label": "Portière", "icon": "ic_car_door", "action_id": "vehicle.open_door" },
+        { "id": "v_drive", "label": "Conduire", "icon": "ic_steering", "action_id": "vehicle.drive" },
+        { "id": "v_insp", "label": "Inspecter", "icon": "ic_search_car", "action_id": "vehicle.inspect" }
+      ]
+    },
+    {
+      "id": "social_submenu",
+      "title": "Interactions Citoyen",
+      "center_x": 0.78,
+      "center_y": 0.64,
+      "deadzone_ratio": 0.22,
+      "ring_color": "#FF2A85",
+      "slices": [
+        { "id": "p_greet", "label": "Saluer", "icon": "ic_wave_hand", "action_id": "player.greet" },
+        { "id": "p_trade", "label": "Échanger", "icon": "ic_exchange", "action_id": "player.trade" },
+        { "id": "p_cuff", "label": "Menotter", "icon": "ic_handcuffs", "action_id": "police.cuff_player", "accent_color": "#FF3B5C" }
+      ]
+    }
+  ],
+  "commands": {
+    "lock": "vehicle.toggle_lock",
+    "trade": "player.trade"
+  },
+  "allowed_resources": [
+    { "name": "core_vehicles", "version": "1.0.0", "required": true },
+    { "name": "core_roleplay", "version": "1.0.0", "required": true }
+  ]
+}

@@ -1,0 +1,176 @@
+name: "03 - Build APK Android"
+
+on:
+  pull_request:
+    branches: [main, develop]
+  push:
+    branches: [main, develop]
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build-apk:
+    name: "Génération APK (${{ startsWith(github.ref, 'refs/tags/') && 'Stable Release' || 'Dev Debug' }})"
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      is_tag: ${{ steps.meta.outputs.is_tag }}
+      artifact_name: ${{ steps.meta.outputs.artifact_name }}
+
+    steps:
+      - name: "Récupérer le dépôt Git"
+        uses: actions/checkout@v4
+
+      - name: "Déterminer le type d'APK (Dev Debug vs Tag Release)"
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+            echo "is_tag=true" >> "$GITHUB_OUTPUT"
+            echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "version_name=${VER}" >> "$GITHUB_OUTPUT"
+            echo "version_code=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+            echo "gradle_task=:app:assembleRelease" >> "$GITHUB_OUTPUT"
+            echo "apk_glob=android/app/build/outputs/apk/release/*.apk" >> "$GITHUB_OUTPUT"
+            echo "retention=30" >> "$GITHUB_OUTPUT"
+            echo "artifact_name=nexus-android-apk-release-${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_tag=false" >> "$GITHUB_OUTPUT"
+            echo "version=dev-${GITHUB_SHA::8}" >> "$GITHUB_OUTPUT"
+            echo "version_name=0.1.0-dev.${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+            echo "version_code=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+            echo "gradle_task=:app:assembleDebug" >> "$GITHUB_OUTPUT"
+            echo "apk_glob=android/app/build/outputs/apk/debug/*.apk" >> "$GITHUB_OUTPUT"
+            echo "retention=7" >> "$GITHUB_OUTPUT"
+            echo "artifact_name=nexus-android-apk-debug-dev-${GITHUB_SHA::8}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: "Configurer JDK 17"
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: "Configurer Gradle 8.11.1 avec cache"
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: "Vérifier et installer Android SDK / NDK / CMake"
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "${ANDROID_HOME:-}" || { echo "::error::ANDROID_HOME manquant"; exit 1; }
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "${SDKMANAGER}" --licenses > /dev/null || true
+          "${SDKMANAGER}" --install \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.1.12297006" \
+            "cmake;3.22.1"
+          df -h .
+
+      - name: "Exécuter les tests unitaires avant empaquetage APK"
+        working-directory: android
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle --no-daemon --stacktrace :app:testDebugUnitTest
+
+      - name: "Préparer le keystore temporaire de signature (Tags stables avec Secrets GitHub uniquement)"
+        if: steps.meta.outputs.is_tag == 'true'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${ANDROID_KEYSTORE_BASE64}" ]]; then
+            echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${RUNNER_TEMP}/release.keystore"
+            chmod 600 "${RUNNER_TEMP}/release.keystore"
+            echo "Signature Release activée via GitHub Secrets (stockage temporaire hors dépôt)."
+          else
+            echo "::warning::Secrets de signature Android non configurés : un APK Release non signé sera généré."
+          fi
+
+      - name: "Générer l'APK Android"
+        working-directory: android
+        env:
+          NEXUS_VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          NEXUS_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          NEXUS_KEYSTORE_PATH: ${{ runner.temp }}/release.keystore
+          NEXUS_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          NEXUS_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          NEXUS_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle --no-daemon --stacktrace ${{ steps.meta.outputs.gradle_task }}
+
+      - name: "Nettoyer immédiatement tout keystore temporaire"
+        if: always()
+        shell: bash
+        run: |
+          rm -f "${RUNNER_TEMP}/release.keystore"
+
+      - name: "Vérifier le contenu réel de l'APK (ABIs natives & empreintes SHA-256)"
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/apk
+          cp ${{ steps.meta.outputs.apk_glob }} dist/apk/
+          APK_FILE=$(ls dist/apk/*.apk | head -n 1)
+          test -f "${APK_FILE}" || { echo "::error::Aucun APK généré"; exit 1; }
+          echo "=== Inspection de ${APK_FILE} ==="
+          unzip -l "${APK_FILE}" | grep "libnexus_android.so"
+          unzip -l "${APK_FILE}" | grep -q "lib/arm64-v8a/libnexus_android.so" || { echo "::error::ABI arm64-v8a absente de l'APK"; exit 1; }
+          unzip -l "${APK_FILE}" | grep -q "lib/x86_64/libnexus_android.so" || { echo "::error::ABI x86_64 absente de l'APK"; exit 1; }
+          (cd dist/apk && sha256sum *.apk > SHA256SUMS.txt)
+          cat dist/apk/SHA256SUMS.txt
+
+      - name: "Archiver l'APK comme artefact GitHub"
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.artifact_name }}
+          path: dist/apk/
+          retention-days: ${{ steps.meta.outputs.retention }}
+          if-no-files-found: error
+
+  publish-apk-release:
+    name: "Publier l'APK dans GitHub Release (Tag stable)"
+    needs: build-apk
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: "Télécharger l'artefact APK compilé"
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build-apk.outputs.artifact_name }}
+          path: release-apk
+
+      - name: "Attacher l'APK à la GitHub Release"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" release-apk/* --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" release-apk/* \
+              --title "NEXUS-MP ${GITHUB_REF_NAME}" \
+              --generate-notes || gh release upload "${GITHUB_REF_NAME}" release-apk/* --clobber
+          fi

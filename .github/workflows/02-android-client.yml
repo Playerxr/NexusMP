@@ -1,0 +1,112 @@
+name: "02 - Build Client Android (NDK + Kotlin)"
+
+on:
+  pull_request:
+    branches: [main, develop]
+  push:
+    branches: [main, develop]
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-client-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build-android-client:
+    name: "Compilation Android NDK/Kotlin (${{ startsWith(github.ref, 'refs/tags/') && 'Stable Release' || 'Dev' }})"
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: "Récupérer le dépôt Git"
+        uses: actions/checkout@v4
+
+      - name: "Déterminer le profil de build (Dev vs Tag Stable)"
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "gradle_compile_task=:app:compileReleaseSources" >> "$GITHUB_OUTPUT"
+            echo "gradle_native_task=:app:externalNativeBuildRelease" >> "$GITHUB_OUTPUT"
+            echo "variant=release" >> "$GITHUB_OUTPUT"
+            echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "retention=30" >> "$GITHUB_OUTPUT"
+          else
+            echo "gradle_compile_task=:app:compileDebugSources" >> "$GITHUB_OUTPUT"
+            echo "gradle_native_task=:app:externalNativeBuildDebug" >> "$GITHUB_OUTPUT"
+            echo "variant=debug" >> "$GITHUB_OUTPUT"
+            echo "version=dev-${GITHUB_SHA::8}" >> "$GITHUB_OUTPUT"
+            echo "retention=7" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: "Configurer JDK 17"
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: "Configurer Gradle 8.11.1 avec cache"
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: "Vérifier et préparer Android SDK, NDK r27 et CMake 3.22.1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "${ANDROID_HOME:-}" || { echo "::error::ANDROID_HOME non défini sur le runner"; exit 1; }
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          test -x "${SDKMANAGER}" || { echo "::error::sdkmanager introuvable dans ANDROID_HOME"; exit 1; }
+          yes | "${SDKMANAGER}" --licenses > /dev/null || true
+          "${SDKMANAGER}" --install \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.1.12297006" \
+            "cmake;3.22.1"
+          echo "=== Vérification des composants installés ==="
+          test -d "${ANDROID_HOME}/ndk/27.1.12297006"
+          test -d "${ANDROID_HOME}/cmake/3.22.1"
+          df -h .
+
+      - name: "Compiler les bibliothèques natives C++20 (arm64-v8a & x86_64) et sources Kotlin"
+        working-directory: android
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle --no-daemon --stacktrace \
+            ${{ steps.meta.outputs.gradle_native_task }} \
+            ${{ steps.meta.outputs.gradle_compile_task }}
+
+      - name: "Exécuter les tests unitaires Kotlin/JVM du client Android"
+        working-directory: android
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle --no-daemon --stacktrace :app:testDebugUnitTest
+
+      - name: "Collecter les bibliothèques natives .so et rapports de tests"
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/android-client/native-libs dist/android-client/test-reports
+          find android/app/build/intermediates/cxx -name "libnexus_android.so" -exec cp --parents {} dist/android-client/native-libs/ \;
+          SO_LIST=$(find dist/android-client/native-libs -name "libnexus_android.so")
+          echo "Bibliothèques libnexus_android.so compilées :"
+          echo "${SO_LIST}"
+          echo "${SO_LIST}" | grep -q "arm64-v8a" || { echo "::error::ABI arm64-v8a manquante"; exit 1; }
+          echo "${SO_LIST}" | grep -q "x86_64" || { echo "::error::ABI x86_64 manquante"; exit 1; }
+          cp -r android/app/build/test-results/testDebugUnitTest dist/android-client/test-reports/
+          (cd dist/android-client && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt)
+
+      - name: "Archiver les artefacts GitHub (Client Android & NDK .so)"
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexus-android-client-${{ steps.meta.outputs.variant }}-${{ steps.meta.outputs.version }}
+          path: dist/android-client/
+          retention-days: ${{ steps.meta.outputs.retention }}
+          if-no-files-found: error

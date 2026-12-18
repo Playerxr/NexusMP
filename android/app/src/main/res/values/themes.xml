@@ -1,0 +1,5 @@
+<resources>
+    <style name="Theme.NexusMP" parent="android:Theme.Material.NoActionBar.Fullscreen">
+        <item name="android:windowBackground">#0A0E17</item>
+    </style>
+</resources>
