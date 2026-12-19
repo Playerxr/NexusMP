@@ -11,6 +11,7 @@
 
 #include <GLES3/gl3.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -80,11 +81,15 @@ private:
     struct GpuMesh {
         GLuint vbo{0};
         std::vector<GpuSubMesh> subMeshes;
+        float boundCenter[3]{0.0f, 0.0f, 0.0f};
+        float boundRadius{12.0f};
+        uint64_t lastUsedFrame{0};
         bool valid{false};
     };
 
     struct GpuTexture {
         GLuint id{0};
+        uint64_t lastUsedFrame{0};
         bool hasAlpha{false};
     };
 
@@ -115,12 +120,15 @@ private:
     float m_animTimeSec{0.0f};
     std::string m_activeAnimName{"idle_stance"};
 
-    // État caméra (orbite derrière le personnage en 3P, ou caméra libre)
-    float m_camX{2495.0f};
+    // État caméra (orbite derrière le personnage en 3P + Spring Arm anti-obstacle, ou caméra libre)
+    float m_camX{2493.0f};
     float m_camY{-1668.0f};
-    float m_camZ{15.5f};
+    float m_camZ{14.8f};
     float m_yawDeg{180.0f};
-    float m_pitchDeg{-14.0f};
+    float m_pitchDeg{-12.0f};
+    float m_camSpringDist{3.85f};
+    float m_camPivotZ{14.3f};
+    bool m_camSpringBlocked{false};
     float m_moveStrafe{0.0f};
     float m_moveForward{0.0f};
     float m_moveVertical{0.0f};
@@ -153,12 +161,20 @@ private:
     std::unordered_map<std::string, GpuMesh> m_gpuMeshes;
     std::unordered_map<std::string, GpuTexture> m_gpuTextures;
 
-    // Statistiques frame courante
+    // Statistiques frame courante & mesure FPS réelle (fenêtre glissante 60 frames)
+    uint64_t m_frameCounter{0};
     uint32_t m_lastDrawCalls{0};
     uint32_t m_lastTrianglesRendered{0};
     uint32_t m_lastInstancesVisible{0};
+    uint32_t m_lastInstancesCulled{0};
     uint32_t m_lastDynamicRendered{0};
     double m_lastFrameTimeSec{0.0};
+    std::array<float, 60> m_frameTimesMs{};
+    std::size_t m_frameTimeCount{0};
+    std::size_t m_frameTimeHead{0};
+    float m_measuredFps{0.0f};
+    float m_avgFrameMs{0.0f};
+    float m_p95FrameMs{0.0f};
 };
 
 }  // namespace mta_port::android_gl

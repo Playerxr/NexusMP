@@ -1,6 +1,8 @@
 package com.nexusmp.client
 
+import android.os.Build
 import android.os.Bundle
+import android.view.Display
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -65,6 +67,7 @@ class MainActivity : ComponentActivity() {
             hide(WindowInsetsCompat.Type.systemBars())
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         }
+        configurePreferredHighRefreshRate()
 
         sandboxDataDir = AssetExtractor.ensureExtracted(this)
         userGtaDataDir = File(getExternalFilesDir(null) ?: filesDir, "gtasa_user_data")
@@ -81,6 +84,7 @@ class MainActivity : ComponentActivity() {
         val autoOpen3d = intent?.getBooleanExtra("auto_open_3d", false) ?: false
         val autoSkin = intent?.getStringExtra("auto_skin") ?: "fam1"
         val autoWalk = intent?.getFloatExtra("auto_walk", 0f) ?: 0f
+        val autoLandmarkIdx = intent?.getIntExtra("auto_landmark", -1) ?: -1
 
         setContent {
             MaterialTheme(colorScheme = androidx.compose.material3.darkColorScheme()) {
@@ -90,8 +94,45 @@ class MainActivity : ComponentActivity() {
                     initialMtaDiagJson = mtaDiagnosticsJson,
                     autoOpen3d = autoOpen3d,
                     autoSkin = autoSkin,
-                    autoWalk = autoWalk
+                    autoWalk = autoWalk,
+                    autoLandmarkIdx = autoLandmarkIdx
                 )
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        configurePreferredHighRefreshRate()
+    }
+
+    /**
+     * Sélectionne le mode d'affichage haute fréquence natif (ex: 90 Hz / 120 Hz sur Redmi)
+     * correspondant à la résolution physique courante, sans forcer de mode non supporté.
+     */
+    private fun configurePreferredHighRefreshRate() {
+        runCatching {
+            val activeDisplay: Display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display ?: return
+            } else {
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay ?: return
+            }
+            val currentMode = activeDisplay.mode ?: return
+            val bestMode = activeDisplay.supportedModes
+                .filter {
+                    it.physicalWidth == currentMode.physicalWidth &&
+                        it.physicalHeight == currentMode.physicalHeight &&
+                        it.refreshRate <= 120.5f
+                }
+                .maxByOrNull { it.refreshRate }
+                ?: return
+
+            val lp = window.attributes
+            if (lp.preferredDisplayModeId != bestMode.modeId || lp.preferredRefreshRate != bestMode.refreshRate) {
+                lp.preferredDisplayModeId = bestMode.modeId
+                lp.preferredRefreshRate = bestMode.refreshRate
+                window.attributes = lp
             }
         }
     }
@@ -117,7 +158,8 @@ fun MtaAndroidPortRoot(
     initialMtaDiagJson: String,
     autoOpen3d: Boolean = false,
     autoSkin: String = "fam1",
-    autoWalk: Float = 0f
+    autoWalk: Float = 0f,
+    autoLandmarkIdx: Int = -1
 ) {
     var screenMode by remember { mutableStateOf(AppScreenMode.DIAGNOSTICS) }
     var mtaDiagJson by remember { mutableStateOf(initialMtaDiagJson) }
@@ -152,6 +194,7 @@ fun MtaAndroidPortRoot(
                 dataRootPath = userGtaDataDir.absolutePath,
                 initialSkin = autoSkin,
                 initialAutoWalk = autoWalk,
+                initialLandmarkIdx = autoLandmarkIdx,
                 onBack = { screenMode = AppScreenMode.DIAGNOSTICS }
             )
         }

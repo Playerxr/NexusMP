@@ -1,6 +1,11 @@
 package com.nexusmp.client.ui
 
+import android.app.Activity
 import android.opengl.GLSurfaceView
+import android.os.Build
+import android.view.Display
+import android.view.Surface
+import android.view.SurfaceHolder
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
@@ -15,15 +20,20 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.nexusmp.client.bridge.MtaNativeBridge
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 private data class SanAndreasLandmark(
@@ -45,6 +55,39 @@ private data class SyncedEntityUi(
     val distanceMeters: Double
 )
 
+@Immutable
+private data class WorldHudSnapshot(
+    val zoneName: String = "Ganton",
+    val cityName: String = "Los Santos",
+    val posX: Int = 2489,
+    val posY: Int = -1668,
+    val posZ: Int = 13,
+    val visibleInstances: Int = 0,
+    val culledInstances: Int = 0,
+    val totalInstances: Int = 0,
+    val dynRendered: Int = 0,
+    val vehicleCount: Int = 0,
+    val remotePlayerCount: Int = 0,
+    val tris: Int = 0,
+    val drawCalls: Int = 0,
+    val gpuMeshes: Int = 0,
+    val gpuTex: Int = 0,
+    val totalTexDb: Int = 0,
+    val totalIfp: Int = 0,
+    val playerAnim: String = "idle_stance",
+    val measuredFps: Float = 0f,
+    val avgFrameMs: Float = 0f,
+    val p95FrameMs: Float = 0f,
+    val displayRefreshHz: Float = 60f,
+    val springArmDist: Float = 3.85f,
+    val springArmBlocked: Boolean = false,
+    val mtaJoined: Boolean = false,
+    val mtaServerName: String = "",
+    val pureSyncTx: Long = 0L,
+    val recentChat: List<String> = emptyList(),
+    val nearestInteractive: SyncedEntityUi? = null
+)
+
 private val kSanAndreasLandmarks = listOf(
     SanAndreasLandmark("Grove St", 2489.0f, -1668.0f, 13.8f, 180.0f),
     SanAndreasLandmark("Downtown LS", 1481.0f, -1735.0f, 15.5f, 90.0f),
@@ -61,6 +104,43 @@ private val kPlayableSkins = listOf(
     "lapd1" to "LSPD",
     "male01" to "Citoyen"
 )
+
+private fun queryActiveDisplay(context: android.content.Context): Display? {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        (context as? Activity)?.display ?: runCatching { context.display }.getOrNull()
+    } else {
+        @Suppress("DEPRECATION")
+        (context as? Activity)?.windowManager?.defaultDisplay
+    }
+}
+
+private fun detectMaxDisplayRefreshHz(context: android.content.Context): Float {
+    val disp = queryActiveDisplay(context) ?: return 60f
+    val cur = disp.mode ?: return disp.refreshRate
+    return disp.supportedModes
+        .filter {
+            it.physicalWidth == cur.physicalWidth &&
+                it.physicalHeight == cur.physicalHeight &&
+                it.refreshRate <= 120.5f
+        }
+        .maxOfOrNull { it.refreshRate }
+        ?: disp.refreshRate
+}
+
+private fun applySurfaceFrameRate(surface: Surface?, targetHz: Float) {
+    if (surface == null || !surface.isValid || targetHz < 30f) return
+    runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            surface.setFrameRate(
+                targetHz,
+                Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                Surface.CHANGE_FRAME_RATE_ALWAYS
+            )
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            surface.setFrameRate(targetHz, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+        }
+    }
+}
 
 private fun buildRadialSlicesForTarget(target: SyncedEntityUi?): Pair<String, List<RadialSliceUiModel>> {
     val items: List<Triple<String, String, String>> = when (target?.type) {
@@ -107,23 +187,290 @@ private fun buildRadialSlicesForTarget(target: SyncedEntityUi?): Pair<String, Li
     return title to slices
 }
 
+private fun parseTelemetrySnapshotOffMain(
+    statsJson: String,
+    sessionJson: String,
+    thirdPersonMode: Boolean,
+    activeRefreshHz: Float
+): WorldHudSnapshot {
+    val parsed = runCatching { JSONObject(statsJson) }.getOrNull()
+    val zoneName = parsed?.optString("zone_name", "Ganton") ?: "Ganton"
+    val cityName = parsed?.optString("city_name", "Los Santos") ?: "Los Santos"
+    val rend = parsed?.optJSONObject("renderer")
+    val streamer = rend?.optJSONObject("streamer")
+
+    val posX = rend?.optDouble(if (thirdPersonMode) "player_x" else "cam_x", 2489.0) ?: 2489.0
+    val posY = rend?.optDouble(if (thirdPersonMode) "player_y" else "cam_y", -1668.0) ?: -1668.0
+    val posZ = rend?.optDouble(if (thirdPersonMode) "player_z" else "cam_z", 12.8) ?: 12.8
+
+    val sessObj = runCatching { JSONObject(sessionJson) }.getOrNull()
+    val mtaStatus = sessObj?.optString("status", "DISCONNECTED") ?: "DISCONNECTED"
+    val mtaJoined = (mtaStatus == "JOINED")
+    val mtaServerName = sessObj?.optString("server_name", "") ?: ""
+    val pureSyncTx = sessObj?.optLong("puresyncs_sent", 0L) ?: 0L
+
+    var vehicleCount = 0
+    var remotePlayerCount = 0
+    var nearestInteractive: SyncedEntityUi? = null
+    val entArr = sessObj?.optJSONArray("entities")
+    if (entArr != null && entArr.length() > 0) {
+        for (i in 0 until entArr.length()) {
+            val e = entArr.optJSONObject(i) ?: continue
+            val type = e.optString("type", "unknown")
+            if (type == "vehicle") vehicleCount++
+            else if (type == "player") remotePlayerCount++
+
+            if (type == "vehicle" || type == "player" || type == "ped") {
+                val ex = e.optDouble("x", 0.0)
+                val ey = e.optDouble("y", 0.0)
+                val ez = e.optDouble("z", 0.0)
+                val dist = sqrt((ex - posX) * (ex - posX) + (ey - posY) * (ey - posY) + (ez - posZ) * (ez - posZ))
+                if (dist <= 18.0 && (nearestInteractive == null || dist < nearestInteractive.distanceMeters)) {
+                    nearestInteractive = SyncedEntityUi(
+                        id = e.optLong("id", -1L),
+                        type = type,
+                        model = e.optInt("model", 0),
+                        name = e.optString("name", ""),
+                        x = ex,
+                        y = ey,
+                        z = ez,
+                        distanceMeters = dist
+                    )
+                }
+            }
+        }
+    }
+
+    val recentChat = buildList {
+        val arr = sessObj?.optJSONArray("chat")
+        if (arr != null && arr.length() > 0) {
+            val start = (arr.length() - 5).coerceAtLeast(0)
+            for (i in start until arr.length()) {
+                val line = arr.optJSONObject(i)?.optString("text", "").orEmpty()
+                if (line.isNotEmpty()) add(line)
+            }
+        }
+    }
+
+    return WorldHudSnapshot(
+        zoneName = zoneName,
+        cityName = cityName,
+        posX = posX.toInt(),
+        posY = posY.toInt(),
+        posZ = posZ.toInt(),
+        visibleInstances = rend?.optInt("instances_visible", 0) ?: 0,
+        culledInstances = rend?.optInt("instances_culled", 0) ?: 0,
+        totalInstances = streamer?.optInt("map_instances", 0) ?: 0,
+        dynRendered = rend?.optInt("dynamic_entities_rendered", 0) ?: 0,
+        vehicleCount = vehicleCount,
+        remotePlayerCount = remotePlayerCount,
+        tris = rend?.optInt("triangles_rendered", 0) ?: 0,
+        drawCalls = rend?.optInt("draw_calls", 0) ?: 0,
+        gpuMeshes = rend?.optInt("gpu_meshes", 0) ?: 0,
+        gpuTex = rend?.optInt("gpu_textures", 0) ?: 0,
+        totalTexDb = streamer?.optInt("texdb_textures", 0) ?: 0,
+        totalIfp = streamer?.optInt("ifp_animations", 0) ?: 0,
+        playerAnim = rend?.optString("player_anim", "idle_stance") ?: "idle_stance",
+        measuredFps = (rend?.optDouble("measured_fps", 0.0) ?: 0.0).toFloat(),
+        avgFrameMs = (rend?.optDouble("avg_frame_ms", 0.0) ?: 0.0).toFloat(),
+        p95FrameMs = (rend?.optDouble("p95_frame_ms", 0.0) ?: 0.0).toFloat(),
+        displayRefreshHz = activeRefreshHz,
+        springArmDist = (rend?.optDouble("spring_arm_dist", 3.85) ?: 3.85).toFloat(),
+        springArmBlocked = rend?.optBoolean("spring_arm_blocked", false) ?: false,
+        mtaJoined = mtaJoined,
+        mtaServerName = mtaServerName,
+        pureSyncTx = pureSyncTx,
+        recentChat = recentChat,
+        nearestInteractive = nearestInteractive
+    )
+}
+
 /**
- * Vue OpenGL ES 3.0 plein écran pour le moteur RenderWare open-source (IMG/IDE/IPL/DFF/TexDB)
+ * Surface OpenGL ES 3.0 totalement isolée de l'état Compose (zéro recomposition sur télémétrie ou tactile).
+ * Demande la fréquence cible haute (90 Hz si supportée par l'écran) via Surface.setFrameRate.
+ */
+@Composable
+private fun RenderWareGlSurface(
+    targetRefreshHz: Float,
+    modifier: Modifier = Modifier
+) {
+    AndroidView(
+        modifier = modifier,
+        factory = { ctx ->
+            GLSurfaceView(ctx).apply {
+                setEGLContextClientVersion(3)
+                holder.addCallback(object : SurfaceHolder.Callback {
+                    override fun surfaceCreated(h: SurfaceHolder) {
+                        applySurfaceFrameRate(h.surface, targetRefreshHz)
+                    }
+
+                    override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) {
+                        applySurfaceFrameRate(h.surface, targetRefreshHz)
+                    }
+
+                    override fun surfaceDestroyed(h: SurfaceHolder) {}
+                })
+                setRenderer(object : GLSurfaceView.Renderer {
+                    override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+                        MtaNativeBridge.nativeRwOnSurfaceCreated()
+                    }
+
+                    override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+                        MtaNativeBridge.nativeRwOnSurfaceChanged(width, height)
+                    }
+
+                    override fun onDrawFrame(gl: GL10?) {
+                        MtaNativeBridge.nativeRwOnDrawFrame()
+                    }
+                })
+                renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
+            }
+        },
+        onRelease = { view ->
+            view.queueEvent {
+                MtaNativeBridge.nativeRwReleaseGl()
+            }
+        }
+    )
+}
+
+/**
+ * Composant HUD isolé : seul ce panneau léger se recompose lors des mises à jour télémétrie (~2,5 Hz).
+ */
+@Composable
+private fun WorldHudTelemetryCard(
+    hudState: State<WorldHudSnapshot>,
+    thirdPersonMode: Boolean
+) {
+    val hud = hudState.value
+    val fpsStr = if (hud.measuredFps > 0.5f) {
+        String.format(java.util.Locale.US, "%.1f FPS", hud.measuredFps)
+    } else {
+        "... FPS"
+    }
+    val hzInt = hud.displayRefreshHz.roundToInt()
+    val msStr = if (hud.avgFrameMs > 0.1f) {
+        String.format(java.util.Locale.US, "%.1fms / P95 %.1fms", hud.avgFrameMs, hud.p95FrameMs)
+    } else {
+        "-"
+    }
+    val camStr = if (thirdPersonMode) {
+        val tag = if (hud.springArmBlocked) " [MUR]" else ""
+        String.format(java.util.Locale.US, " • Cam %.1fm%s", hud.springArmDist, tag)
+    } else {
+        ""
+    }
+    val drawnInst = (hud.visibleInstances - hud.culledInstances).coerceAtLeast(0)
+
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Column(
+            modifier = Modifier
+                .background(Color(0xC8090D16), RoundedCornerShape(10.dp))
+                .padding(horizontal = 12.dp, vertical = 6.dp)
+        ) {
+            Text(
+                text = "${hud.zoneName} • ${hud.cityName}" + if (hud.mtaJoined) {
+                    "  |  MTA LIVE: ${hud.mtaServerName.ifBlank { "Serveur" }}"
+                } else {
+                    "  |  $fpsStr / ${hzInt}Hz ($msStr)"
+                },
+                color = if (hud.mtaJoined) Color(0xFF4ADE80) else Color(0xFF38BDF8),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.ExtraBold
+            )
+            Text(
+                text = "Pos (${hud.posX}, ${hud.posY}, ${hud.posZ}) • Map $drawnInst/${hud.visibleInstances} (${hud.culledInstances} cull) • ${hud.tris} tris (${hud.drawCalls})$camStr",
+                color = Color(0xFFE2E8F0),
+                fontSize = 10.sp
+            )
+            Text(
+                text = "GPU ${hud.gpuMeshes} DFF / ${hud.gpuTex}/${hud.totalTexDb} Tex • IFP ${hud.totalIfp} (${hud.playerAnim}) • Dyn ${hud.dynRendered} (V ${hud.vehicleCount}, J ${hud.remotePlayerCount}) • TX ${hud.pureSyncTx}",
+                color = Color(0xFF94A3B8),
+                fontSize = 9.sp
+            )
+        }
+
+        if (hud.recentChat.isNotEmpty()) {
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 360.dp)
+                    .background(Color(0x99090D16), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                hud.recentChat.forEach { msg ->
+                    Text(
+                        text = msg,
+                        color = Color(0xFFF8FAFC),
+                        fontSize = 10.sp,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ContextualInteractButton(
+    hudState: State<WorldHudSnapshot>,
+    onOpenRadial: (SyncedEntityUi?) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val nearestInteractive = hudState.value.nearestInteractive
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        if (nearestInteractive != null) {
+            val distLabel = String.format(java.util.Locale.US, "%.1fm", nearestInteractive.distanceMeters)
+            val targetLabel = when (nearestInteractive.type) {
+                "vehicle" -> "Véhicule #${nearestInteractive.id} (M${nearestInteractive.model}) • $distLabel"
+                "player" -> "${nearestInteractive.name.ifBlank { "Joueur #${nearestInteractive.id}" }} • $distLabel"
+                else -> "PNJ #${nearestInteractive.id} • $distLabel"
+            }
+            Button(
+                onClick = { onOpenRadial(nearestInteractive) },
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xE6F59E0B))
+            ) {
+                Text("Interagir : $targetLabel", color = Color(0xFF090D16), fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
+            }
+        } else {
+            Button(
+                onClick = { onOpenRadial(null) },
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xCC0284C7))
+            ) {
+                Text("Roue d'actions MTA", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+            }
+        }
+    }
+}
+
+/**
+ * Vue OpenGL ES 3.0 plein écran pour le moteur RenderWare open-source (IMG/IDE/IPL/DFF/TexDB/IFP)
  * couplée en temps réel à la session multijoueur MTA:SA (PURESYNC, ENTITY_ADD, CHAT, LUA_EVENT).
- * Zéro cube provisoire / zéro asset propriétaire embarqué.
+ * Architecture découplée : télémétrie & JSON hors thread principal, zéro recomposition sur le joystick.
  */
 @Composable
 fun RenderWareWorldScreen(
     dataRootPath: String,
     initialSkin: String = "fam1",
     initialAutoWalk: Float = 0f,
+    initialLandmarkIdx: Int = -1,
     onBack: () -> Unit
 ) {
-    var statsJson by remember { mutableStateOf("{}") }
-    var sessionJson by remember { mutableStateOf("{\"status\":\"DISCONNECTED\"}") }
+    val context = LocalContext.current
+    val targetRefreshHz = remember(context) { detectMaxDisplayRefreshHz(context) }
+
+    // État télémétrie isolé (lu uniquement par WorldHudTelemetryCard & ContextualInteractButton)
+    val hudState = remember { mutableStateOf(WorldHudSnapshot(displayRefreshHz = targetRefreshHz)) }
+
+    // Référence non-observable pour les vecteurs tactiles : évite toute recomposition Compose au drag
+    val moveVecRef = remember { floatArrayOf(0f, initialAutoWalk, 0f) }
+
     var verticalDir by remember { mutableFloatStateOf(0f) }
-    var joyX by remember { mutableFloatStateOf(0f) }
-    var joyY by remember { mutableFloatStateOf(initialAutoWalk) }
     var thirdPersonMode by remember { mutableStateOf(true) }
     var isSprinting by remember { mutableStateOf(false) }
     var skinIndex by remember {
@@ -137,6 +484,18 @@ fun RenderWareWorldScreen(
     var radialHighlight by remember { mutableIntStateOf(-1) }
     var actionFeedback by remember { mutableStateOf("") }
 
+    val thirdPersonRef = rememberUpdatedState(thirdPersonMode)
+
+    LaunchedEffect(Unit) {
+        if (initialLandmarkIdx in kSanAndreasLandmarks.indices) {
+            val lm = kSanAndreasLandmarks[initialLandmarkIdx]
+            MtaNativeBridge.nativeRwTeleport(lm.x, lm.y, lm.z, lm.yaw)
+        }
+        if (initialAutoWalk != 0f) {
+            MtaNativeBridge.nativeRwSetMoveInput(0f, initialAutoWalk, 0f)
+        }
+    }
+
     LaunchedEffect(thirdPersonMode) {
         MtaNativeBridge.nativeRwSetControlMode(thirdPersonMode)
     }
@@ -149,22 +508,42 @@ fun RenderWareWorldScreen(
         MtaNativeBridge.nativeRwSetPlayerSkin(kPlayableSkins[skinIndex].first)
     }
 
-    LaunchedEffect(joyX, joyY, verticalDir) {
-        MtaNativeBridge.nativeRwSetMoveInput(joyX, joyY, verticalDir)
-    }
-
-    // Boucle de synchro temps réel (20 Hz) : pulse réseau + entités dynamiques GLES3 + PURESYNC TX
+    // Boucle de synchro réseau + télémétrie exécutée HORS thread principal (Dispatchers.Default)
     LaunchedEffect(Unit) {
-        var tick = 0
-        while (true) {
-            runCatching {
-                sessionJson = MtaNativeBridge.nativeMtaSyncWorldStep()
-                if (tick % 4 == 0) {
-                    statsJson = MtaNativeBridge.nativeRwGetStatsJson()
+        withContext(Dispatchers.Default) {
+            var lastSessionJson = "{\"status\":\"DISCONNECTED\"}"
+            var lastStatsMs = 0L
+            var mtaActive = false
+
+            while (isActive) {
+                val nowMs = System.currentTimeMillis()
+                runCatching {
+                    // Pulse réseau MTA à 20 Hz si connecté/en connexion, sinon vérifie toutes les 400 ms
+                    if (mtaActive || nowMs - lastStatsMs >= 400L) {
+                        lastSessionJson = MtaNativeBridge.nativeMtaSyncWorldStep()
+                        mtaActive = !lastSessionJson.contains("\"status\":\"DISCONNECTED\"")
+                    }
+
+                    // Télémétrie HUD & parsing JSON à 2,5 Hz (400 ms) hors thread principal
+                    if (nowMs - lastStatsMs >= 400L) {
+                        lastStatsMs = nowMs
+                        val statsJson = MtaNativeBridge.nativeRwGetStatsJson()
+                        val liveHz = queryActiveDisplay(context)?.refreshRate ?: targetRefreshHz
+                        val snap = parseTelemetrySnapshotOffMain(
+                            statsJson = statsJson,
+                            sessionJson = lastSessionJson,
+                            thirdPersonMode = thirdPersonRef.value,
+                            activeRefreshHz = liveHz
+                        )
+                        if (snap != hudState.value) {
+                            withContext(Dispatchers.Main.immediate) {
+                                hudState.value = snap
+                            }
+                        }
+                    }
                 }
+                delay(if (mtaActive) 50L else 200L)
             }
-            tick++
-            delay(50L)
         }
     }
 
@@ -178,81 +557,6 @@ fun RenderWareWorldScreen(
     DisposableEffect(Unit) {
         onDispose {
             MtaNativeBridge.nativeRwSetMoveInput(0f, 0f, 0f)
-        }
-    }
-
-    val parsed = remember(statsJson) { runCatching { JSONObject(statsJson) }.getOrNull() }
-    val zoneName = parsed?.optString("zone_name", "Ganton") ?: "Ganton"
-    val cityName = parsed?.optString("city_name", "Los Santos") ?: "Los Santos"
-    val rend = parsed?.optJSONObject("renderer")
-    val streamer = rend?.optJSONObject("streamer")
-    val tris = rend?.optInt("triangles_rendered", 0) ?: 0
-    val draws = rend?.optInt("draw_calls", 0) ?: 0
-    val visible = rend?.optInt("instances_visible", 0) ?: 0
-    val dynRendered = rend?.optInt("dynamic_entities_rendered", 0) ?: 0
-    val gpuMeshes = rend?.optInt("gpu_meshes", 0) ?: 0
-    val gpuTex = rend?.optInt("gpu_textures", 0) ?: 0
-    val camX = rend?.optDouble(if (thirdPersonMode) "player_x" else "cam_x", 2489.0) ?: 2489.0
-    val camY = rend?.optDouble(if (thirdPersonMode) "player_y" else "cam_y", -1668.0) ?: -1668.0
-    val camZ = rend?.optDouble(if (thirdPersonMode) "player_z" else "cam_z", 12.8) ?: 12.8
-    val playerAnim = rend?.optString("player_anim", "idle_stance") ?: "idle_stance"
-    val totalInst = streamer?.optInt("map_instances", 0) ?: 0
-    val totalTexDb = streamer?.optInt("texdb_textures", 0) ?: 0
-    val totalIfp = streamer?.optInt("ifp_animations", 0) ?: 0
-
-    // Session MTA temps réel (entités synchronisées + chat serveur)
-    val sessObj = remember(sessionJson) { runCatching { JSONObject(sessionJson) }.getOrNull() }
-    val mtaStatus = sessObj?.optString("status", "DISCONNECTED") ?: "DISCONNECTED"
-    val mtaJoined = (mtaStatus == "JOINED")
-    val mtaServerName = sessObj?.optString("server_name", "") ?: ""
-    val pureSyncTx = sessObj?.optLong("puresyncs_sent", 0L) ?: 0L
-    val luaEvRx = sessObj?.optLong("lua_events_received", 0L) ?: 0L
-
-    val syncedEntities = remember(sessionJson, camX, camY, camZ) {
-        buildList {
-            val arr = sessObj?.optJSONArray("entities")
-            if (arr != null) {
-                for (i in 0 until arr.length()) {
-                    val e = arr.optJSONObject(i) ?: continue
-                    val ex = e.optDouble("x", 0.0)
-                    val ey = e.optDouble("y", 0.0)
-                    val ez = e.optDouble("z", 0.0)
-                    val dx = ex - camX
-                    val dy = ey - camY
-                    val dz = ez - camZ
-                    add(
-                        SyncedEntityUi(
-                            id = e.optLong("id", -1L),
-                            type = e.optString("type", "unknown"),
-                            model = e.optInt("model", 0),
-                            name = e.optString("name", ""),
-                            x = ex,
-                            y = ey,
-                            z = ez,
-                            distanceMeters = sqrt(dx * dx + dy * dy + dz * dz)
-                        )
-                    )
-                }
-            }
-        }.sortedBy { it.distanceMeters }
-    }
-
-    val vehicleCount = syncedEntities.count { it.type == "vehicle" }
-    val remotePlayerCount = syncedEntities.count { it.type == "player" }
-    val nearestInteractive = syncedEntities.firstOrNull {
-        (it.type == "vehicle" || it.type == "player" || it.type == "ped") && it.distanceMeters <= 18.0
-    }
-
-    val recentChat = remember(sessionJson) {
-        buildList {
-            val arr = sessObj?.optJSONArray("chat")
-            if (arr != null) {
-                val start = (arr.length() - 5).coerceAtLeast(0)
-                for (i in start until arr.length()) {
-                    val line = arr.optJSONObject(i)?.optString("text", "").orEmpty()
-                    if (line.isNotEmpty()) add(line)
-                }
-            }
         }
     }
 
@@ -279,33 +583,10 @@ fun RenderWareWorldScreen(
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
-        // Surface matérielle OpenGL ES 3.0 native
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { ctx ->
-                GLSurfaceView(ctx).apply {
-                    setEGLContextClientVersion(3)
-                    setRenderer(object : GLSurfaceView.Renderer {
-                        override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
-                            MtaNativeBridge.nativeRwOnSurfaceCreated()
-                        }
-
-                        override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
-                            MtaNativeBridge.nativeRwOnSurfaceChanged(width, height)
-                        }
-
-                        override fun onDrawFrame(gl: GL10?) {
-                            MtaNativeBridge.nativeRwOnDrawFrame()
-                        }
-                    })
-                    renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
-                }
-            },
-            onRelease = { view ->
-                view.queueEvent {
-                    MtaNativeBridge.nativeRwReleaseGl()
-                }
-            }
+        // Surface matérielle OpenGL ES 3.0 native isolée (support 90 Hz via Surface.setFrameRate)
+        RenderWareGlSurface(
+            targetRefreshHz = targetRefreshHz,
+            modifier = Modifier.fillMaxSize()
         )
 
         // Zone tactile caméra (moitié droite de l'écran, désactivée pendant la roue radiale)
@@ -320,14 +601,14 @@ fun RenderWareWorldScreen(
                             change.consume()
                             MtaNativeBridge.nativeRwAddLookDelta(
                                 -dragAmount.x * 0.22f,
-                                -dragAmount.y * 0.18f
+                                -dragAmount.y * 0.16f
                             )
                         }
                     }
             )
         }
 
-        // Bandeau HUD supérieur : vraie zone CZoneNames + télémétrie GPU RenderWare + état MTA live
+        // Bandeau HUD supérieur : composant enfant isolé pour la télémétrie
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -337,54 +618,10 @@ fun RenderWareWorldScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.Top
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Column(
-                    modifier = Modifier
-                        .background(Color(0xC8090D16), RoundedCornerShape(10.dp))
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
-                ) {
-                    Text(
-                        text = "$zoneName • $cityName" + if (mtaJoined) {
-                            "  |  MTA LIVE: ${mtaServerName.ifBlank { "Serveur" }}"
-                        } else {
-                            "  |  Exploration locale"
-                        },
-                        color = if (mtaJoined) Color(0xFF4ADE80) else Color(0xFF38BDF8),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.ExtraBold
-                    )
-                    Text(
-                        text = "Pos (${camX.toInt()}, ${camY.toInt()}, ${camZ.toInt()}) • Map $visible/$totalInst • Dyn $dynRendered (Véh $vehicleCount, J $remotePlayerCount) • $tris tris ($draws)",
-                        color = Color(0xFFE2E8F0),
-                        fontSize = 10.sp
-                    )
-                    Text(
-                        text = "GPU $gpuMeshes DFF / $gpuTex/$totalTexDb Tex • IFP $totalIfp ($playerAnim) • Sync TX $pureSyncTx",
-                        color = Color(0xFF94A3B8),
-                        fontSize = 9.sp
-                    )
-                }
-
-                // Flux chat serveur MTA compact (5 dernières lignes)
-                if (recentChat.isNotEmpty()) {
-                    Column(
-                        modifier = Modifier
-                            .widthIn(max = 360.dp)
-                            .background(Color(0x99090D16), RoundedCornerShape(8.dp))
-                            .padding(horizontal = 8.dp, vertical = 5.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp)
-                    ) {
-                        recentChat.forEach { msg ->
-                            Text(
-                                text = msg,
-                                color = Color(0xFFF8FAFC),
-                                fontSize = 10.sp,
-                                maxLines = 1
-                            )
-                        }
-                    }
-                }
-            }
+            WorldHudTelemetryCard(
+                hudState = hudState,
+                thirdPersonMode = thirdPersonMode
+            )
 
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Button(
@@ -486,48 +723,21 @@ fun RenderWareWorldScreen(
             )
         }
 
-        // Bouton d'interaction contextuelle (véhicule/joueur MTA proche ou Actions générales)
-        Row(
+        // Bouton d'interaction contextuelle isolé
+        ContextualInteractButton(
+            hudState = hudState,
+            onOpenRadial = { target ->
+                radialTarget = target
+                radialHighlight = -1
+                showRadialMenu = true
+            },
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .safeDrawingPadding()
-                .padding(bottom = 18.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            if (nearestInteractive != null) {
-                val distLabel = String.format(java.util.Locale.US, "%.1fm", nearestInteractive.distanceMeters)
-                val targetLabel = when (nearestInteractive.type) {
-                    "vehicle" -> "Véhicule #${nearestInteractive.id} (M${nearestInteractive.model}) • $distLabel"
-                    "player" -> "${nearestInteractive.name.ifBlank { "Joueur #${nearestInteractive.id}" }} • $distLabel"
-                    else -> "PNJ #${nearestInteractive.id} • $distLabel"
-                }
-                Button(
-                    onClick = {
-                        radialTarget = nearestInteractive
-                        radialHighlight = -1
-                        showRadialMenu = true
-                    },
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xE6F59E0B))
-                ) {
-                    Text("Interagir : $targetLabel", color = Color(0xFF090D16), fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
-                }
-            } else {
-                Button(
-                    onClick = {
-                        radialTarget = null
-                        radialHighlight = -1
-                        showRadialMenu = true
-                    },
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xCC0284C7))
-                ) {
-                    Text("Roue d'actions MTA", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                }
-            }
-        }
+                .padding(bottom = 18.dp)
+        )
 
-        // Joystick virtuel de déplacement (bas gauche)
+        // Joystick virtuel de déplacement (appel JNI direct : zéro recomposition Compose sur drag)
         Box(
             modifier = Modifier
                 .align(Alignment.BottomStart)
@@ -537,8 +747,9 @@ fun RenderWareWorldScreen(
             VirtualJoystick(
                 accentColor = Color(0xFF38BDF8),
                 onVectorChanged = { dx, dy ->
-                    joyX = dx
-                    joyY = dy
+                    moveVecRef[0] = dx
+                    moveVecRef[1] = dy
+                    MtaNativeBridge.nativeRwSetMoveInput(dx, dy, moveVecRef[2])
                 }
             )
         }
@@ -569,7 +780,11 @@ fun RenderWareWorldScreen(
                 Button(
                     onClick = {
                         thirdPersonMode = !thirdPersonMode
-                        if (thirdPersonMode) verticalDir = 0f
+                        if (thirdPersonMode) {
+                            verticalDir = 0f
+                            moveVecRef[2] = 0f
+                            MtaNativeBridge.nativeRwSetMoveInput(moveVecRef[0], moveVecRef[1], 0f)
+                        }
                     },
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                     shape = RoundedCornerShape(10.dp),
@@ -612,7 +827,11 @@ fun RenderWareWorldScreen(
             } else {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
-                        onClick = { verticalDir = if (verticalDir > 0.5f) 0f else 1f },
+                        onClick = {
+                            verticalDir = if (verticalDir > 0.5f) 0f else 1f
+                            moveVecRef[2] = verticalDir
+                            MtaNativeBridge.nativeRwSetMoveInput(moveVecRef[0], moveVecRef[1], verticalDir)
+                        },
                         shape = RoundedCornerShape(10.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = if (verticalDir > 0.5f) Color(0xFF0EA5E9) else Color(0xCC1E293B)
@@ -621,7 +840,11 @@ fun RenderWareWorldScreen(
                         Text("Monter +Z", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     }
                     Button(
-                        onClick = { verticalDir = if (verticalDir < -0.5f) 0f else -1f },
+                        onClick = {
+                            verticalDir = if (verticalDir < -0.5f) 0f else -1f
+                            moveVecRef[2] = verticalDir
+                            MtaNativeBridge.nativeRwSetMoveInput(moveVecRef[0], moveVecRef[1], verticalDir)
+                        },
                         shape = RoundedCornerShape(10.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = if (verticalDir < -0.5f) Color(0xFF0EA5E9) else Color(0xCC1E293B)
@@ -674,7 +897,6 @@ fun RenderWareWorldScreen(
                         }
                     )
 
-                    // Accès direct par tap rapide (pratique sur petit écran) + fermer
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         wheelSlices.forEach { slice ->
                             Button(

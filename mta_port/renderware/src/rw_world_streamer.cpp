@@ -218,6 +218,15 @@ bool RwWorldStreamer::readFromAnyImg(const std::string& entryNameLower, std::vec
     return false;
 }
 
+std::shared_ptr<const RwMesh> RwWorldStreamer::findCachedMesh(const std::string& modelNameLower) const {
+    if (modelNameLower.empty()) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const auto it = m_meshCache.find(modelNameLower);
+    return (it != m_meshCache.end()) ? it->second : nullptr;
+}
+
 std::shared_ptr<const RwMesh> RwWorldStreamer::loadModelMesh(const std::string& modelNameLower) {
     const std::string key = toLowerAscii(modelNameLower);
     if (key.empty()) {
@@ -561,6 +570,94 @@ bool RwWorldStreamer::isHorizontalMoveBlocked(
         }
     }
     return false;
+}
+
+bool RwWorldStreamer::raycastWorldSegment(
+    const std::vector<RwMapInstance>& nearbyInstances,
+    float ox, float oy, float oz,
+    float tx, float ty, float tz,
+    float& outHitDistance) const {
+    const float sx = tx - ox;
+    const float sy = ty - oy;
+    const float sz = tz - oz;
+    const float segLen = std::sqrt(sx * sx + sy * sy + sz * sz);
+    if (segLen < 1e-4f) {
+        return false;
+    }
+    const float dirX = sx / segLen;
+    const float dirY = sy / segLen;
+    const float dirZ = sz / segLen;
+    const float midX = 0.5f * (ox + tx);
+    const float midY = 0.5f * (oy + ty);
+
+    bool hitAny = false;
+    float closestT = segLen;
+    constexpr float kMinHitDist = 0.12f;
+
+    for (const auto& inst : nearbyInstances) {
+        const float pdx = inst.posX - midX;
+        const float pdy = inst.posY - midY;
+        if (pdx * pdx + pdy * pdy > 95.0f * 95.0f) {
+            continue;
+        }
+        // Lecture cache pur (zéro accès disque sur le thread de rendu OpenGL)
+        auto mesh = findCachedMesh(inst.modelNameLower);
+        if (!mesh || mesh->vertices.empty() || mesh->subMeshes.empty()) {
+            continue;
+        }
+
+        float R[9];
+        buildInstanceRotation3x3(inst, R);
+
+        const float rx = ox - inst.posX;
+        const float ry = oy - inst.posY;
+        const float rz = oz - inst.posZ;
+        const float lox = R[0] * rx + R[1] * ry + R[2] * rz;
+        const float loy = R[3] * rx + R[4] * ry + R[5] * rz;
+        const float loz = R[6] * rx + R[7] * ry + R[8] * rz;
+        const float ldx = R[0] * dirX + R[1] * dirY + R[2] * dirZ;
+        const float ldy = R[3] * dirX + R[4] * dirY + R[5] * dirZ;
+        const float ldz = R[6] * dirX + R[7] * dirY + R[8] * dirZ;
+
+        // Broadphase sphère englobante le long du segment
+        const float cx = mesh->boundCenter[0] - lox;
+        const float cy = mesh->boundCenter[1] - loy;
+        const float cz = mesh->boundCenter[2] - loz;
+        const float proj = cx * ldx + cy * ldy + cz * ldz;
+        const float rad = mesh->boundRadius + 0.6f;
+        if (proj < -rad || proj > closestT + rad) {
+            continue;
+        }
+        const float perpX = cx - proj * ldx;
+        const float perpY = cy - proj * ldy;
+        const float perpZ = cz - proj * ldz;
+        if (perpX * perpX + perpY * perpY + perpZ * perpZ > rad * rad) {
+            continue;
+        }
+
+        const auto& verts = mesh->vertices;
+        for (const auto& sm : mesh->subMeshes) {
+            const auto& idx = sm.indices;
+            for (std::size_t i = 0; i + 2u < idx.size(); i += 3u) {
+                float t = 0.0f, lnx = 0.0f, lny = 0.0f, lnz = 1.0f;
+                if (!rayTriangleIntersect(
+                        lox, loy, loz, ldx, ldy, ldz,
+                        verts[idx[i]], verts[idx[i + 1u]], verts[idx[i + 2u]],
+                        t, lnx, lny, lnz)) {
+                    continue;
+                }
+                if (t >= kMinHitDist && t < closestT) {
+                    closestT = t;
+                    hitAny = true;
+                }
+            }
+        }
+    }
+
+    if (hitAny) {
+        outHitDistance = closestT;
+    }
+    return hitAny;
 }
 
 }  // namespace mta_port::rw

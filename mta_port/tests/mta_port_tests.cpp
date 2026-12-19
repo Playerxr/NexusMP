@@ -811,6 +811,15 @@ void testRenderWareParsersAndStreamer() {
     check(hitGround && std::fabs(groundZ - 13.5f) < 0.05f,
           "RwWorldStreamer::queryGroundHeight hits RenderWare quad surface at exact Z=13.5");
 
+    // 5b. Raycast Spring Arm caméra : segment coupant le quad à Z=13.5 depuis Z=15.5 vers Z=11.5 -> hitDist == 2.0m
+    float camHitDist = 0.0f;
+    const bool hitArm = streamer.raycastWorldSegment(
+        nearCopies, 2496.0f, -1685.0f, 15.5f, 2496.0f, -1685.0f, 11.5f, camHitDist);
+    const bool missArm = streamer.raycastWorldSegment(
+        nearCopies, 2496.0f, -1685.0f, 15.5f, 2496.0f, -1685.0f, 14.0f, camHitDist);
+    check(hitArm && std::fabs(camHitDist - 2.0f) < 0.05f && !missArm,
+          "RwWorldStreamer::raycastWorldSegment detects Spring Arm obstacle at exact 2.0m and clears unobstructed path");
+
     // 6. Filtrage TOBJ jour/nuit (timeOn=22, timeOff=5 masqué à midi, actif à 23h)
     mta_port::rw::IdeIplWorld tobjWorld;
     tobjWorld.parseIdeText("tobj\n9094, day_lights, txd, 225, 132, 5, 22\n9095, night_lights, txd, 400, 132, 22, 5\nend\n");

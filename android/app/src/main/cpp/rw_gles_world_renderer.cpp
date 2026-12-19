@@ -239,6 +239,39 @@ double nowSeconds() {
     return std::chrono::duration<double>(clock::now().time_since_epoch()).count();
 }
 
+struct FrustumPlanes {
+    float p[6][4]{};  // a, b, c, d normalisés (point inside si a*x + b*y + c*z + d >= -r)
+};
+
+FrustumPlanes extractFrustumPlanes(const Mat4& vp) {
+    FrustumPlanes fp{};
+    auto setPlane = [&](int idx, float a, float b, float c, float d) {
+        const float invLen = 1.0f / std::max(1e-6f, std::sqrt(a * a + b * b + c * c));
+        fp.p[idx][0] = a * invLen;
+        fp.p[idx][1] = b * invLen;
+        fp.p[idx][2] = c * invLen;
+        fp.p[idx][3] = d * invLen;
+    };
+    // Colonnes vp[col*4 + row] -> ligne r = (vp[r], vp[4+r], vp[8+r], vp[12+r])
+    setPlane(0, vp[3] + vp[0], vp[7] + vp[4], vp[11] + vp[8],  vp[15] + vp[12]);  // Left
+    setPlane(1, vp[3] - vp[0], vp[7] - vp[4], vp[11] - vp[8],  vp[15] - vp[12]);  // Right
+    setPlane(2, vp[3] + vp[1], vp[7] + vp[5], vp[11] + vp[9],  vp[15] + vp[13]);  // Bottom
+    setPlane(3, vp[3] - vp[1], vp[7] - vp[5], vp[11] - vp[9],  vp[15] - vp[13]);  // Top
+    setPlane(4, vp[3] + vp[2], vp[7] + vp[6], vp[11] + vp[10], vp[15] + vp[14]);  // Near
+    setPlane(5, vp[3] - vp[2], vp[7] - vp[6], vp[11] - vp[10], vp[15] - vp[14]);  // Far
+    return fp;
+}
+
+bool sphereInFrustum(const FrustumPlanes& fp, float x, float y, float z, float radius) {
+    for (int i = 0; i < 6; ++i) {
+        const float dist = fp.p[i][0] * x + fp.p[i][1] * y + fp.p[i][2] * z + fp.p[i][3];
+        if (dist < -radius) {
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 RwGlesWorldRenderer::~RwGlesWorldRenderer() {
@@ -387,7 +420,11 @@ void RwGlesWorldRenderer::addLookDelta(float deltaYawDeg, float deltaPitchDeg) {
     m_yawDeg += deltaYawDeg;
     if (m_yawDeg > 360.0f) m_yawDeg -= 360.0f;
     if (m_yawDeg < -360.0f) m_yawDeg += 360.0f;
-    m_pitchDeg = std::clamp(m_pitchDeg + deltaPitchDeg, -80.0f, 80.0f);
+    if (m_thirdPersonMode) {
+        m_pitchDeg = std::clamp(m_pitchDeg + deltaPitchDeg, -32.0f, 16.0f);
+    } else {
+        m_pitchDeg = std::clamp(m_pitchDeg + deltaPitchDeg, -80.0f, 80.0f);
+    }
 }
 
 void RwGlesWorldRenderer::teleportTo(float x, float y, float z, float yawDeg) {
@@ -399,11 +436,14 @@ void RwGlesWorldRenderer::teleportTo(float x, float y, float z, float yawDeg) {
     m_playerHeadingDeg = yawDeg;
     m_isGrounded = false;
     m_needsGroundSnap = true;
+    m_camSpringDist = 3.85f;
+    m_camPivotZ = z + 1.50f;
+    m_camSpringBlocked = false;
     m_camX = x;
     m_camY = y;
     m_camZ = z + 2.5f;
     m_yawDeg = yawDeg;
-    m_pitchDeg = m_thirdPersonMode ? -14.0f : -8.0f;
+    m_pitchDeg = m_thirdPersonMode ? -12.0f : -8.0f;
     m_forceRequery = true;
 }
 
@@ -419,7 +459,10 @@ void RwGlesWorldRenderer::setControlMode(bool thirdPerson) {
         m_playerVelZ = 0.0f;
         m_playerHeadingDeg = m_yawDeg;
         m_needsGroundSnap = true;
-        m_pitchDeg = std::clamp(m_pitchDeg, -55.0f, 22.0f);
+        m_camSpringDist = 3.85f;
+        m_camPivotZ = m_camZ + 1.50f;
+        m_camSpringBlocked = false;
+        m_pitchDeg = std::clamp(m_pitchDeg, -32.0f, 16.0f);
     }
     m_forceRequery = true;
 }
@@ -524,6 +567,7 @@ RwGlesWorldRenderer::GpuMesh* RwGlesWorldRenderer::getOrUploadGpuMesh(
     int& uploadBudget) {
     const auto it = m_gpuMeshes.find(modelNameLower);
     if (it != m_gpuMeshes.end()) {
+        it->second.lastUsedFrame = m_frameCounter;
         return it->second.valid ? &it->second : nullptr;
     }
     if (uploadBudget <= 0) {
@@ -531,22 +575,39 @@ RwGlesWorldRenderer::GpuMesh* RwGlesWorldRenderer::getOrUploadGpuMesh(
     }
     --uploadBudget;
 
+    // Éviction LRU douce (~15% des plus anciens) au lieu d'une purge totale du cache GPU
     if (m_gpuMeshes.size() >= kMaxGpuMeshes) {
-        for (auto& [k, gm] : m_gpuMeshes) {
-            if (gm.vbo) glDeleteBuffers(1, &gm.vbo);
-            for (auto& sm : gm.subMeshes) {
-                if (sm.ibo) glDeleteBuffers(1, &sm.ibo);
+        std::vector<std::pair<uint64_t, std::string>> lru;
+        lru.reserve(m_gpuMeshes.size());
+        for (const auto& [k, gm] : m_gpuMeshes) {
+            lru.emplace_back(gm.lastUsedFrame, k);
+        }
+        const std::size_t toEvict = std::max<std::size_t>(16u, m_gpuMeshes.size() / 6u);
+        std::nth_element(lru.begin(), lru.begin() + static_cast<std::ptrdiff_t>(toEvict), lru.end(),
+                         [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (std::size_t i = 0; i < toEvict; ++i) {
+            auto eit = m_gpuMeshes.find(lru[i].second);
+            if (eit != m_gpuMeshes.end()) {
+                if (eit->second.vbo) glDeleteBuffers(1, &eit->second.vbo);
+                for (auto& sm : eit->second.subMeshes) {
+                    if (sm.ibo) glDeleteBuffers(1, &sm.ibo);
+                }
+                m_gpuMeshes.erase(eit);
             }
         }
-        m_gpuMeshes.clear();
     }
 
     auto cpuMesh = m_streamer.loadModelMesh(modelNameLower);
     GpuMesh gm{};
+    gm.lastUsedFrame = m_frameCounter;
     if (!cpuMesh || cpuMesh->vertices.empty() || cpuMesh->subMeshes.empty()) {
         m_gpuMeshes[modelNameLower] = std::move(gm);
         return nullptr;
     }
+    gm.boundCenter[0] = cpuMesh->boundCenter[0];
+    gm.boundCenter[1] = cpuMesh->boundCenter[1];
+    gm.boundCenter[2] = cpuMesh->boundCenter[2];
+    gm.boundRadius = cpuMesh->boundRadius;
 
     // Si maillage skinné (personnage), pré-évalue la pose debout IDLE_stance pour le VBO statique
     // (permet aux joueurs distants MTA de se tenir debout naturellement)
@@ -597,28 +658,43 @@ RwGlesWorldRenderer::GpuTexture RwGlesWorldRenderer::getOrUploadGpuTexture(
     const std::string& txdHintLower,
     int& texBudget) {
     if (texNameLower.empty()) {
-        return GpuTexture{m_whiteTex, false};
+        return GpuTexture{m_whiteTex, m_frameCounter, false};
     }
     const auto it = m_gpuTextures.find(texNameLower);
     if (it != m_gpuTextures.end()) {
-        return it->second.id ? it->second : GpuTexture{m_whiteTex, false};
+        it->second.lastUsedFrame = m_frameCounter;
+        return it->second.id ? it->second : GpuTexture{m_whiteTex, m_frameCounter, false};
     }
     if (texBudget <= 0) {
-        return GpuTexture{m_whiteTex, false};
+        return GpuTexture{m_whiteTex, m_frameCounter, false};
     }
     --texBudget;
 
+    // Éviction LRU douce des textures (~15% des plus anciennes)
     if (m_gpuTextures.size() >= kMaxGpuTextures) {
-        for (auto& [k, gt] : m_gpuTextures) {
-            if (gt.id && gt.id != m_whiteTex) glDeleteTextures(1, &gt.id);
+        std::vector<std::pair<uint64_t, std::string>> lru;
+        lru.reserve(m_gpuTextures.size());
+        for (const auto& [k, gt] : m_gpuTextures) {
+            lru.emplace_back(gt.lastUsedFrame, k);
         }
-        m_gpuTextures.clear();
+        const std::size_t toEvict = std::max<std::size_t>(24u, m_gpuTextures.size() / 6u);
+        std::nth_element(lru.begin(), lru.begin() + static_cast<std::ptrdiff_t>(toEvict), lru.end(),
+                         [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (std::size_t i = 0; i < toEvict; ++i) {
+            auto eit = m_gpuTextures.find(lru[i].second);
+            if (eit != m_gpuTextures.end()) {
+                if (eit->second.id && eit->second.id != m_whiteTex) {
+                    glDeleteTextures(1, &eit->second.id);
+                }
+                m_gpuTextures.erase(eit);
+            }
+        }
     }
 
     auto cpuTex = m_streamer.loadTextureRgba(texNameLower, txdHintLower);
     if (!cpuTex || cpuTex->rgba.empty() || cpuTex->width == 0 || cpuTex->height == 0) {
-        m_gpuTextures[texNameLower] = GpuTexture{0, false};
-        return GpuTexture{m_whiteTex, false};
+        m_gpuTextures[texNameLower] = GpuTexture{0, m_frameCounter, false};
+        return GpuTexture{m_whiteTex, m_frameCounter, false};
     }
 
     GLuint tid = 0;
@@ -636,7 +712,7 @@ RwGlesWorldRenderer::GpuTexture RwGlesWorldRenderer::getOrUploadGpuTexture(
         cpuTex->rgba.data());
     glGenerateMipmap(GL_TEXTURE_2D);
 
-    const GpuTexture entry{tid, cpuTex->hasAlpha};
+    const GpuTexture entry{tid, m_frameCounter, cpuTex->hasAlpha};
     m_gpuTextures[texNameLower] = entry;
     return entry;
 }
@@ -647,8 +723,36 @@ void RwGlesWorldRenderer::onDrawFrame() {
     }
 
     const double tNow = nowSeconds();
-    const float dt = std::clamp(static_cast<float>(tNow - m_lastFrameTimeSec), 0.001f, 0.1f);
+    const double rawDtSec = (m_lastFrameTimeSec > 0.0) ? (tNow - m_lastFrameTimeSec) : (1.0 / 60.0);
+    const float dt = std::clamp(static_cast<float>(rawDtSec), 0.001f, 0.1f);
     m_lastFrameTimeSec = tNow;
+    ++m_frameCounter;
+
+    // Mesure réelle des FPS et temps de frame (P50/avg/P95) sur fenêtre glissante de 60 frames
+    const float rawFrameMs = std::clamp(static_cast<float>(rawDtSec * 1000.0), 1.0f, 500.0f);
+    m_frameTimesMs[m_frameTimeHead] = rawFrameMs;
+    m_frameTimeHead = (m_frameTimeHead + 1u) % m_frameTimesMs.size();
+    if (m_frameTimeCount < m_frameTimesMs.size()) {
+        ++m_frameTimeCount;
+    }
+    float measuredFpsNow = m_measuredFps;
+    float avgMsNow = m_avgFrameMs;
+    float p95MsNow = m_p95FrameMs;
+    if (m_frameTimeCount >= 4u && (m_frameCounter % 6u == 0u || m_frameTimeCount < 16u)) {
+        std::array<float, 60> sorted{};
+        float sumMs = 0.0f;
+        for (std::size_t i = 0; i < m_frameTimeCount; ++i) {
+            sorted[i] = m_frameTimesMs[i];
+            sumMs += sorted[i];
+        }
+        std::sort(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(m_frameTimeCount));
+        avgMsNow = sumMs / static_cast<float>(m_frameTimeCount);
+        measuredFpsNow = (avgMsNow > 0.1f) ? (1000.0f / avgMsNow) : 0.0f;
+        const std::size_t p95Idx = std::min(
+            m_frameTimeCount - 1u,
+            static_cast<std::size_t>(static_cast<float>(m_frameTimeCount) * 0.95f));
+        p95MsNow = sorted[p95Idx];
+    }
 
     bool doReset = false;
     bool thirdPerson = true;
@@ -666,7 +770,7 @@ void RwGlesWorldRenderer::onDrawFrame() {
         moveFwd = m_moveForward;
         moveVert = m_moveVertical;
         yaw = m_yawDeg;
-        pitch = thirdPerson ? std::clamp(m_pitchDeg, -55.0f, 24.0f) : m_pitchDeg;
+        pitch = thirdPerson ? std::clamp(m_pitchDeg, -32.0f, 16.0f) : m_pitchDeg;
         m_pitchDeg = pitch;
         sprinting = m_isSprinting;
         jumpReq = m_jumpRequested;
@@ -820,14 +924,65 @@ void RwGlesWorldRenderer::onDrawFrame() {
             activeAnim = "walk_player";
         }
 
-        // Caméra orbitale 3e personne derrière l'épaule du personnage
-        constexpr float kCamDist = 4.3f;
+        // Caméra 3e personne style GTA San Andreas avec Spring Arm anti-obstacles & amortissement doux
+        constexpr float kCamDesiredDist = 3.85f;
+        constexpr float kCamMinDist = 0.80f;
+        constexpr float kCamWallMargin = 0.32f;
+
+        float prevSpringDist = kCamDesiredDist;
+        float prevPivotZ = pz + 1.50f;
+        {
+            std::lock_guard<std::mutex> lock(m_stateMutex);
+            prevSpringDist = m_camSpringDist;
+            prevPivotZ = m_camPivotZ;
+        }
+
+        const float desiredPivotZ = pz + 1.50f;
+        const float pivotAlpha = needSnap ? 1.0f : (1.0f - std::exp(-14.0f * dt));
+        const float smoothPivotZ = (std::abs(desiredPivotZ - prevPivotZ) > 3.0f)
+            ? desiredPivotZ
+            : (prevPivotZ + (desiredPivotZ - prevPivotZ) * pivotAlpha);
+
         lookTargetX = px;
         lookTargetY = py;
-        lookTargetZ = pz + 1.48f;
-        cx = lookTargetX - dirX * kCamDist;
-        cy = lookTargetY - dirY * kCamDist;
-        cz = std::max(pz + 0.45f, lookTargetZ - dirZ * kCamDist);
+        lookTargetZ = smoothPivotZ;
+
+        // Sonde Spring Arm : rayon central + 2 sondes latérales (±0.18m) pour éviter tout clipping near-plane
+        const float armEndX = lookTargetX - dirX * kCamDesiredDist;
+        const float armEndY = lookTargetY - dirY * kCamDesiredDist;
+        const float armEndZ = lookTargetZ - dirZ * kCamDesiredDist;
+
+        float minHitDist = kCamDesiredDist;
+        bool springBlocked = false;
+        auto probeArm = [&](float offRight) {
+            const float ox = lookTargetX + camRightX * offRight;
+            const float oy = lookTargetY + camRightY * offRight;
+            const float ex = armEndX + camRightX * offRight;
+            const float ey = armEndY + camRightY * offRight;
+            float hitD = kCamDesiredDist;
+            if (m_streamer.raycastWorldSegment(instances, ox, oy, lookTargetZ, ex, ey, armEndZ, hitD)) {
+                if (hitD < minHitDist) {
+                    minHitDist = hitD;
+                    springBlocked = true;
+                }
+            }
+        };
+        probeArm(0.0f);
+        probeArm(-0.18f);
+        probeArm(+0.18f);
+
+        const float targetSpringDist = springBlocked
+            ? std::clamp(minHitDist - kCamWallMargin, kCamMinDist, kCamDesiredDist)
+            : kCamDesiredDist;
+
+        // Amortissement asymétrique : rapprochement réactif contre un mur, recul progressif sans à-coup
+        const float springRate = (targetSpringDist < prevSpringDist) ? 18.0f : 5.5f;
+        const float springAlpha = 1.0f - std::exp(-springRate * dt);
+        const float smoothSpringDist = prevSpringDist + (targetSpringDist - prevSpringDist) * springAlpha;
+
+        cx = lookTargetX - dirX * smoothSpringDist;
+        cy = lookTargetY - dirY * smoothSpringDist;
+        cz = std::max(pz + 0.42f, lookTargetZ - dirZ * smoothSpringDist);
 
         {
             std::lock_guard<std::mutex> lock(m_stateMutex);
@@ -845,6 +1000,9 @@ void RwGlesWorldRenderer::onDrawFrame() {
                 m_animTimeSec += dt;
             }
             animTime = m_animTimeSec;
+            m_camSpringDist = smoothSpringDist;
+            m_camPivotZ = smoothPivotZ;
+            m_camSpringBlocked = springBlocked;
             m_camX = cx;
             m_camY = cy;
             m_camZ = cz;
@@ -864,9 +1022,10 @@ void RwGlesWorldRenderer::onDrawFrame() {
     }
 
     const float aspect = static_cast<float>(m_viewportW) / static_cast<float>(std::max(1, m_viewportH));
-    const Mat4 proj = perspectiveMat4(68.0f, aspect, 0.25f, 420.0f);
+    const Mat4 proj = perspectiveMat4(68.0f, aspect, 0.20f, 420.0f);
     const Mat4 view = lookAtZUp(cx, cy, cz, lookTargetX, lookTargetY, lookTargetZ);
     const Mat4 vp = mulMat4(proj, view);
+    const FrustumPlanes frustum = extractFrustumPlanes(vp);
 
     glUseProgram(m_program);
     glUniform3f(m_uCamPosLoc, cx, cy, cz);
@@ -882,6 +1041,7 @@ void RwGlesWorldRenderer::onDrawFrame() {
     int texUploadBudget = 16;
     uint32_t drawCalls = 0;
     uint32_t trisRendered = 0;
+    uint32_t instancesCulled = 0;
 
     struct DeferredAlphaDraw {
         const GpuMesh* mesh;
@@ -900,6 +1060,15 @@ void RwGlesWorldRenderer::onDrawFrame() {
         if (!gm) continue;
 
         const Mat4 model = buildInstanceModelMatrix(inst);
+        // Frustum culling 6 plans sur la sphère englobante monde (élimine ~60% des draw calls hors écran)
+        const float bx = model[0] * gm->boundCenter[0] + model[4] * gm->boundCenter[1] + model[8]  * gm->boundCenter[2] + model[12];
+        const float by = model[1] * gm->boundCenter[0] + model[5] * gm->boundCenter[1] + model[9]  * gm->boundCenter[2] + model[13];
+        const float bz = model[2] * gm->boundCenter[0] + model[6] * gm->boundCenter[1] + model[10] * gm->boundCenter[2] + model[14];
+        if (!sphereInFrustum(frustum, bx, by, bz, gm->boundRadius + 1.5f)) {
+            ++instancesCulled;
+            continue;
+        }
+
         const Mat4 mvp = mulMat4(vp, model);
         glUniformMatrix4fv(m_uModelLoc, 1, GL_FALSE, model.data());
         glUniformMatrix4fv(m_uMvpLoc, 1, GL_FALSE, mvp.data());
@@ -1117,7 +1286,11 @@ void RwGlesWorldRenderer::onDrawFrame() {
     m_lastDrawCalls = drawCalls;
     m_lastTrianglesRendered = trisRendered;
     m_lastInstancesVisible = static_cast<uint32_t>(instances.size());
+    m_lastInstancesCulled = instancesCulled;
     m_lastDynamicRendered = dynRendered;
+    m_measuredFps = measuredFpsNow;
+    m_avgFrameMs = avgMsNow;
+    m_p95FrameMs = p95MsNow;
 }
 
 std::string RwGlesWorldRenderer::buildRendererSnapshotJson() const {
@@ -1137,7 +1310,13 @@ std::string RwGlesWorldRenderer::buildRendererSnapshotJson() const {
        << "\"grounded\":" << (m_isGrounded ? "true" : "false") << ","
        << "\"yaw\":" << m_yawDeg << ","
        << "\"pitch\":" << m_pitchDeg << ","
+       << "\"spring_arm_dist\":" << m_camSpringDist << ","
+       << "\"spring_arm_blocked\":" << (m_camSpringBlocked ? "true" : "false") << ","
+       << "\"measured_fps\":" << m_measuredFps << ","
+       << "\"avg_frame_ms\":" << m_avgFrameMs << ","
+       << "\"p95_frame_ms\":" << m_p95FrameMs << ","
        << "\"instances_visible\":" << m_lastInstancesVisible << ","
+       << "\"instances_culled\":" << m_lastInstancesCulled << ","
        << "\"dynamic_entities_rendered\":" << m_lastDynamicRendered << ","
        << "\"draw_calls\":" << m_lastDrawCalls << ","
        << "\"triangles_rendered\":" << m_lastTrianglesRendered << ","

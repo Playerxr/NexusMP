@@ -74,8 +74,17 @@ public:
         float toY,
         float radius = 0.38f);
 
+    // Raycast 3D générique sur segment [orig -> target] (utilisé par le Spring Arm caméra).
+    // Utilise uniquement les maillages déjà en cache RAM afin de ne jamais bloquer le thread GL.
+    bool raycastWorldSegment(
+        const std::vector<RwMapInstance>& nearbyInstances,
+        float ox, float oy, float oz,
+        float tx, float ty, float tz,
+        float& outHitDistance) const;
+
 private:
     bool readFromAnyImg(const std::string& entryNameLower, std::vector<uint8_t>& outBytes) const;
+    std::shared_ptr<const RwMesh> findCachedMesh(const std::string& modelNameLower) const;
 
     mutable std::mutex m_mutex;
     RwWorldStats m_stats{};
