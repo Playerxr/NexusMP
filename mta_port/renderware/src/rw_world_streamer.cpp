@@ -475,6 +475,67 @@ void closestPointOnTriangle(
     qz = a.pz + abz * v + acz * w;
 }
 
+bool containsAnyToken(const std::string& haystack, std::initializer_list<const char*> needles) {
+    for (const char* n : needles) {
+        if (haystack.find(n) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Arbres solides dont le tronc reste bloquant en collision (palmiers, chênes, pins, cèdres, etc.)
+bool isSolidTreeModelName(const std::string& nameLower) {
+    return containsAnyToken(nameLower, {
+        "tree", "palm", "pine", "cedar", "cypress", "oak", "elm", "birch",
+        "fir", "spruce", "redwood", "sequoia", "willow", "trunk", "stump",
+        "cactus", "deadwood", "eucalyp", "joshua", "sjmpalm", "vgs_palm",
+        "sm_veg_tree", "veg_palm", "gtatree"
+    });
+}
+
+// Broussailles, buissons, fougères, agaves, plantes basses et haies traversables (hors arbres et bâtiments)
+bool isNonSolidBrushModelName(const std::string& nameLower) {
+    if (nameLower.empty() || isSolidTreeModelName(nameLower)) {
+        return false;
+    }
+    if (containsAnyToken(nameLower, {
+            "shop", "store", "house", "bldg", "build", "wall", "fence",
+            "power", "chem", "factory", "bridge", "road", "ground", "gate"
+        })) {
+        return false;
+    }
+    return containsAnyToken(nameLower, {
+        "bush", "shrub", "fern", "weed", "agave", "yucca", "aloe",
+        "ivy", "vine", "bramble", "briar", "scrub", "hedge", "flower",
+        "flw", "foliage", "pplant", "kmb_plant", "cj_plant", "sand_plant",
+        "veg_plant", "pot_plant", "plant_", "reed", "kelp", "moss",
+        "sage", "veg_v", "veg_p", "veg_b", "veg_f", "veg_i", "veg_g",
+        "veg_w", "sm_veg", "genveg", "vgs_veg", "des_bush", "new_bush"
+    });
+}
+
+// Sous-maillages purement feuillage/broussaille (feuilles basses d'arbres ou buissons intégrés).
+// Préserve toujours les troncs (bark/trunk/wood) et les terrains/pelouses (grass/lawn/ground).
+bool isFoliageSubMeshTexture(const std::string& texLower) {
+    if (texLower.empty()) {
+        return false;
+    }
+    if (containsAnyToken(texLower, {
+            "bark", "trunk", "wood", "stump", "ground", "lawn", "turf",
+            "grass", "wall", "brick", "conc", "road", "asph", "sand",
+            "dirt", "rock", "stone", "metal", "wood"
+        })) {
+        return false;
+    }
+    return containsAnyToken(texLower, {
+        "bush", "shrub", "fern", "weed", "agave", "yucca", "aloe",
+        "ivy", "vine", "leaf", "leaves", "frond", "foliage", "flower",
+        "bramble", "hedge", "pplant", "bch_", "newtreeleaves", "kb_ivy",
+        "sm_agave", "veg_leaf"
+    });
+}
+
 }  // namespace
 
 bool RwWorldStreamer::queryGroundHeight(
@@ -494,6 +555,9 @@ bool RwWorldStreamer::queryGroundHeight(
         bestZ = -1e9f;
 
         for (const auto& inst : nearbyInstances) {
+            if (isNonSolidBrushModelName(inst.modelNameLower)) {
+                continue;
+            }
             auto mesh = findCachedMesh(inst.modelNameLower);
             if (!mesh && diskFallback) {
                 const float pdx = inst.posX - px;
@@ -532,6 +596,9 @@ bool RwWorldStreamer::queryGroundHeight(
 
             const auto& verts = mesh->vertices;
             for (const auto& sm : mesh->subMeshes) {
+                if (isFoliageSubMeshTexture(sm.textureNameLower)) {
+                    continue;
+                }
                 const auto& idx = sm.indices;
                 for (std::size_t i = 0; i + 2u < idx.size(); i += 3u) {
                     float t = 0.0f, lnx = 0.0f, lny = 0.0f, lnz = 1.0f;
@@ -632,6 +699,9 @@ bool RwWorldStreamer::resolveHorizontalCapsuleMove(
     candidates.reserve(8u);
 
     for (const auto& inst : nearbyInstances) {
+        if (isNonSolidBrushModelName(inst.modelNameLower)) {
+            continue;
+        }
         auto mesh = findCachedMesh(inst.modelNameLower);
         if (!mesh || mesh->vertices.empty() || mesh->subMeshes.empty()) {
             continue;
@@ -711,6 +781,9 @@ bool RwWorldStreamer::resolveHorizontalCapsuleMove(
 
                 const auto& verts = mesh.vertices;
                 for (const auto& sm : mesh.subMeshes) {
+                    if (isFoliageSubMeshTexture(sm.textureNameLower)) {
+                        continue;
+                    }
                     const auto& idx = sm.indices;
                     for (std::size_t i = 0; i + 2u < idx.size(); i += 3u) {
                         const RwVertex& v0 = verts[idx[i]];
@@ -870,6 +943,9 @@ bool RwWorldStreamer::raycastWorldSegment(
     constexpr float kMinHitDist = 0.12f;
 
     for (const auto& inst : nearbyInstances) {
+        if (isNonSolidBrushModelName(inst.modelNameLower)) {
+            continue;
+        }
         // Lecture cache pur (zéro accès disque sur le thread de rendu OpenGL)
         auto mesh = findCachedMesh(inst.modelNameLower);
         if (!mesh || mesh->vertices.empty() || mesh->subMeshes.empty()) {
@@ -919,6 +995,9 @@ bool RwWorldStreamer::raycastWorldSegment(
 
         const auto& verts = mesh->vertices;
         for (const auto& sm : mesh->subMeshes) {
+            if (isFoliageSubMeshTexture(sm.textureNameLower)) {
+                continue;
+            }
             const auto& idx = sm.indices;
             for (std::size_t i = 0; i + 2u < idx.size(); i += 3u) {
                 float t = 0.0f, lnx = 0.0f, lny = 0.0f, lnz = 1.0f;

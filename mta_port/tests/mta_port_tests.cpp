@@ -679,6 +679,8 @@ void testRenderWareParsersAndStreamer() {
 
     // 2. Archive IMG v2 (VER2) avec : Mobile Native DFF + PC DFF + Binary IPL ("bnry")
     const auto mobDff = buildSyntheticMobileNativeDff("synthetic_wall");
+    const auto bushDff = buildSyntheticMobileNativeDff("sm_agave_1");
+    const auto palmDff = buildSyntheticMobileNativeDff("palm_bark");
     const auto pcDff = buildSyntheticPcDff();
     std::vector<uint8_t> binIpl;
     binIpl.insert(binIpl.end(), {'b', 'n', 'r', 'y'});
@@ -694,6 +696,8 @@ void testRenderWareParsersAndStreamer() {
     struct EntryBlob { std::string name; std::vector<uint8_t> bytes; };
     std::vector<EntryBlob> imgBlobs = {
         {"test_mobile_house.dff", mobDff},
+        {"sm_agave_1.dff", bushDff},
+        {"veg_palm01.dff", palmDff},
         {"test_pc_prop.dff", pcDff},
         {"lae2_stream0.ipl", binIpl}
     };
@@ -771,7 +775,7 @@ void testRenderWareParsersAndStreamer() {
     check(streamer.mountUserDataDir(tmpRoot.string()),
           "RwWorldStreamer mounts synthetic Mobile GTA:SA dir (case-insensitive paths)");
     const auto st = streamer.stats();
-    check(st.isMobileLayout && st.imgArchivesLoaded == 1u && st.totalImgEntries == 3u &&
+    check(st.isMobileLayout && st.imgArchivesLoaded == 1u && st.totalImgEntries == 5u &&
               st.binaryIplFilesLoaded == 1u && st.totalMapInstances == 2u,
           "RwWorldStreamer indexed IMG v2, IDE, text IPL & binary bnry IPL");
 
@@ -857,6 +861,30 @@ void testRenderWareParsersAndStreamer() {
         const float cornerDist = std::hypot(cx - 2495.0f, cy - (-1686.0f));
         check(hitCorner && cornerDist >= 0.36f,
               "resolveHorizontalCapsuleMove repels player capsule from sharp pillar edge (no clipping)");
+
+        // 4) Broussaille/buisson non-solide traversable vs arbre (tronc) conservé solide (les 2 maillages en cache!)
+        auto bushMesh = streamer.loadModelMesh("sm_agave_1");
+        auto palmMesh = streamer.loadModelMesh("veg_palm01");
+        check(bushMesh != nullptr && palmMesh != nullptr,
+              "Loaded synthetic bush (sm_agave_1) and tree trunk (veg_palm01) into RAM cache");
+
+        mta_port::rw::RwMapInstance bushInst = wallInst;
+        bushInst.modelNameLower = "sm_agave_1";
+        std::vector<mta_port::rw::RwMapInstance> bushList = {bushInst};
+        float bx = 0.0f, by = 0.0f;
+        const bool hitBush = streamer.resolveHorizontalCapsuleMove(
+            bushList, 2496.0f, -1686.60f, 13.5f, 2496.0f, -1685.40f, 0.38f, bx, by);
+        check(!hitBush && std::fabs(by - (-1685.40f)) < 1e-3f,
+              "resolveHorizontalCapsuleMove ignores bush/underbrush (sm_agave_1) so player walks freely through brush");
+
+        mta_port::rw::RwMapInstance palmInst = wallInst;
+        palmInst.modelNameLower = "veg_palm01";
+        std::vector<mta_port::rw::RwMapInstance> palmList = {palmInst};
+        float tx = 0.0f, ty = 0.0f;
+        const bool hitTree = streamer.resolveHorizontalCapsuleMove(
+            palmList, 2496.0f, -1686.60f, 13.5f, 2496.0f, -1685.40f, 0.38f, tx, ty);
+        check(hitTree && ty <= -1686.36f,
+              "resolveHorizontalCapsuleMove preserves solid collision on tree trunks (veg_palm01 / palm_bark)");
     }
 
     // 6. Filtrage TOBJ jour/nuit (timeOn=22, timeOff=5 masqué à midi, actif à 23h)
