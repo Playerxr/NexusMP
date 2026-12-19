@@ -146,8 +146,8 @@ void testMtaXmlModule() {
         xml->DeleteXML(aclFile);
     }
 
-    CXMLFile* metaFile = xml->CreateXML("resources/core_vehicles/meta.xml", false, true);
-    check(metaFile != nullptr && metaFile->Parse(), "mtasa-blue CXMLFile::Parse('resources/core_vehicles/meta.xml')");
+    CXMLFile* metaFile = xml->CreateXML("resources/freeroam_rp/meta.xml", false, true);
+    check(metaFile != nullptr && metaFile->Parse(), "mtasa-blue CXMLFile::Parse('resources/freeroam_rp/meta.xml')");
     if (metaFile) {
         CXMLNode* root = metaFile->GetRootNode();
         check(root != nullptr && root->FindSubNode("script", 0) != nullptr,
