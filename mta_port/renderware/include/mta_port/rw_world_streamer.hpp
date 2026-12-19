@@ -2,7 +2,7 @@
  *  mta_port/renderware — Orchestrateur de streaming du monde San Andreas
  *  Monte le dossier légal fourni par l'utilisateur (PC ou Android Mobile
  *  extrait depuis files.zip), charge gta.dat / IDE / IPL (texte + binaire),
- *  indexe gta3.img / gta_int.img / player.img + texdb/*, et décode à la volée
+ *  indexe gta3.img / gta_int.img / player.img + texdb/, et décode à la volée
  *  les maillages DFF et textures RGBA8888 autour du joueur.
  *  Licence : GNU GPLv3
  *****************************************************************************/

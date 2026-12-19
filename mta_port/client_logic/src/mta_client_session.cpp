@@ -719,7 +719,7 @@ bool MtaClientSession::handleIncomingPacket(unsigned char ucPacketID, NetBitStre
         case PACKET_ID_PLAYER_PURESYNC:
             onPacketPlayerPureSync(bitStream);
             return true;
-        case PACKET_ID_VEHICLE_PURESYNC:
+        case PACKET_ID_PLAYER_VEHICLE_PURESYNC:
             onPacketVehiclePureSync(bitStream);
             return true;
         case PACKET_ID_LUA_EVENT:
