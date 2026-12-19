@@ -162,10 +162,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cp build-e2e/mta_port/net.so upstream/mtasa-blue/Bin/server/x64/net.so
-          mkdir -p dist/mtasa-official-server
+          STAGE="dist/official-stage"
+          rm -rf "${STAGE}" dist/mtasa-official-server
+          mkdir -p "${STAGE}" dist/mtasa-official-server
+          cp -r upstream/mtasa-blue/Bin/server "${STAGE}/server"
+          chmod -R u+w "${STAGE}/server"
+          cp build-e2e/mta_port/net.so "${STAGE}/server/x64/net.so"
+          cp LICENSE THIRD_PARTY_LICENSES.md "${STAGE}/server/"
           tar -czf "dist/mtasa-official-server/mtasa-blue-server-opennet-linux-x64-${GITHUB_SHA::8}.tar.gz" \
-            -C upstream/mtasa-blue/Bin server
+            -C "${STAGE}" server
           (cd dist/mtasa-official-server && sha256sum *.tar.gz > SHA256SUMS.txt)
           cat dist/mtasa-official-server/SHA256SUMS.txt
 
