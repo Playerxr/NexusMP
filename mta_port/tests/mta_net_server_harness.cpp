@@ -297,7 +297,7 @@ static bool OnHandshakePacket(
                 entBs->WriteBit(false);  // attached
                 entBs->WriteBit(true);   // collisions
                 entBs->WriteBit(true);   // callProp
-                entBs->WriteCompressed(static_cast<unsigned int>(0));  // customData
+                entBs->WriteCompressed(static_cast<unsigned short>(0));  // customData (unsigned short)
                 entBs->WriteCompressed(static_cast<unsigned short>(0)); // nameLen
                 entBs->Write(static_cast<unsigned char>(1));  // syncTimeCtx
                 const std::string dummyType = "map";
@@ -314,7 +314,7 @@ static bool OnHandshakePacket(
                 entBs->WriteBit(false);
                 entBs->WriteBit(true);
                 entBs->WriteBit(true);
-                entBs->WriteCompressed(static_cast<unsigned int>(0));
+                entBs->WriteCompressed(static_cast<unsigned short>(0));
                 const std::string vehName = "GroveInfernus";
                 entBs->WriteCompressed(static_cast<unsigned short>(vehName.size()));
                 entBs->Write(vehName.data(), static_cast<int>(vehName.size()));

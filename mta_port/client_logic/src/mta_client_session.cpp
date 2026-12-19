@@ -1296,13 +1296,13 @@ void MtaClientSession::onPacketEntityAdd(NetBitStreamInterface& bitStream) {
         bool callPropagation = true;
         if (!bitStream.ReadBit(collisionsEnabled) || !bitStream.ReadBit(callPropagation)) break;
 
-        // Custom synced element data
-        unsigned int numCustomData = 0;
+        // Custom synced element data (CCustomData::CountOnlySynchronized() retourne unsigned short !)
+        unsigned short numCustomData = 0;
         if (!bitStream.ReadCompressed(numCustomData)) break;
         std::vector<std::pair<std::string, std::string>> customData;
-        customData.reserve(std::min<unsigned int>(numCustomData, 64u));
+        customData.reserve(std::min<unsigned short>(numCustomData, static_cast<unsigned short>(64u)));
         bool customDataOk = true;
-        for (unsigned int c = 0; c < numCustomData; ++c) {
+        for (unsigned short c = 0; c < numCustomData; ++c) {
             unsigned char keyLen = 0;
             if (!bitStream.Read(keyLen)) { customDataOk = false; break; }
             std::string key(keyLen, '\0');
