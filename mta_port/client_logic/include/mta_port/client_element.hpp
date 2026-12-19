@@ -6,6 +6,11 @@
  *****************************************************************************/
 #pragma once
 
+#ifndef SHARED_UTIL_WITH_FAST_HASH_MAP
+    #define SHARED_UTIL_WITH_FAST_HASH_MAP 1
+#endif
+
+#include <SharedUtil.h>
 #include <Common.h>
 #include <CVector.h>
 #include <CElementArray.h>
