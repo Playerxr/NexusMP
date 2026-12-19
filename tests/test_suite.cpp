@@ -170,7 +170,7 @@ void testLuaSandboxAndResourceManager() {
     core::PermissionEngine perms;
     core::EventBus bus;
 
-    scripting::ScriptRuntime sandbox("untrusted_test", true, world, perms, bus, 5000);
+    scripting::ScriptRuntime sandbox("untrusted_test", true, world, perms, bus, {}, {}, 5000);
 
     // 1. OS & IO libraries must not exist in sandbox
     auto ioCheck = sandbox.executeCode("assert(io == nil and os == nil and dofile == nil and package == nil)");
