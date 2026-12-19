@@ -92,7 +92,39 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(mta_shared_logic PRIVATE -w)
 endif()
 
-# 6. Implémentation Open-Source GPLv3 des interfaces réseau MTA (NetBitStreamInterface, CNet, CNetServer)
+# 6. Adaptation ISO C++20 à la volée de Client/sdk/game/{CGame.h,CEntity.h} pour GCC/Clang/Android NDK
+#    (Sans modifier le sous-module upstream/mtasa-blue : corrige les 3 forward-declarations
+#     d'enum MSVC-only et __declspec(novtable) pour permettre une compilation ISO C++20 stricte.)
+set(MTA_COMPAT_SDK_DIR "${CMAKE_CURRENT_BINARY_DIR}/compat_sdk")
+file(MAKE_DIRECTORY "${MTA_COMPAT_SDK_DIR}/game")
+
+file(READ "${MTA_BLUE_DIR}/Client/sdk/game/CGame.h" _MTA_CGAME_H)
+string(REPLACE "#include \"Common.h\"" "#include <game/Common.h>" _MTA_CGAME_H "${_MTA_CGAME_H}")
+string(REPLACE "#include \"CWeaponInfo.h\"" "#include <game/CWeaponInfo.h>" _MTA_CGAME_H "${_MTA_CGAME_H}")
+string(REPLACE "enum eEntityType;" "enum eEntityType : int;" _MTA_CGAME_H "${_MTA_CGAME_H}")
+string(REPLACE "enum ePedPieceTypes;" "enum ePedPieceTypes : int;" _MTA_CGAME_H "${_MTA_CGAME_H}")
+string(REPLACE "class __declspec(novtable) CGame" "class CGame" _MTA_CGAME_H "${_MTA_CGAME_H}")
+file(WRITE "${MTA_COMPAT_SDK_DIR}/game/CGame.h" "${_MTA_CGAME_H}")
+
+file(READ "${MTA_BLUE_DIR}/Client/sdk/game/CEntity.h" _MTA_CENTITY_H)
+string(REPLACE "#include \"Common.h\"" "#include <game/Common.h>" _MTA_CENTITY_H "${_MTA_CENTITY_H}")
+string(REPLACE "enum eBone;" "enum eBone : int;" _MTA_CENTITY_H "${_MTA_CENTITY_H}")
+string(REPLACE "enum eEntityType\r\n{" "enum eEntityType : int\n{" _MTA_CENTITY_H "${_MTA_CENTITY_H}")
+string(REPLACE "enum eEntityType\n{" "enum eEntityType : int\n{" _MTA_CENTITY_H "${_MTA_CENTITY_H}")
+file(WRITE "${MTA_COMPAT_SDK_DIR}/game/CEntity.h" "${_MTA_CENTITY_H}")
+
+file(READ "${MTA_BLUE_DIR}/Client/sdk/game/CPhysical.h" _MTA_CPHYSICAL_H)
+string(REPLACE "#include \"CEntity.h\"" "#include <game/CEntity.h>" _MTA_CPHYSICAL_H "${_MTA_CPHYSICAL_H}")
+file(WRITE "${MTA_COMPAT_SDK_DIR}/game/CPhysical.h" "${_MTA_CPHYSICAL_H}")
+
+file(READ "${MTA_BLUE_DIR}/Client/sdk/game/CVehicle.h" _MTA_CVEHICLE_H)
+string(REPLACE "#include \"Common.h\"" "#include <game/Common.h>" _MTA_CVEHICLE_H "${_MTA_CVEHICLE_H}")
+string(REPLACE "#include \"CPhysical.h\"" "#include <game/CPhysical.h>" _MTA_CVEHICLE_H "${_MTA_CVEHICLE_H}")
+string(REPLACE "#include \"CWeaponInfo.h\"" "#include <game/CWeaponInfo.h>" _MTA_CVEHICLE_H "${_MTA_CVEHICLE_H}")
+string(REPLACE "#include \"CDamageManager.h\"" "#include <game/CDamageManager.h>" _MTA_CVEHICLE_H "${_MTA_CVEHICLE_H}")
+file(WRITE "${MTA_COMPAT_SDK_DIR}/game/CVehicle.h" "${_MTA_CVEHICLE_H}")
+
+# 7. Implémentation Open-Source GPLv3 des interfaces réseau MTA (NetBitStreamInterface, CNet, CNetServer)
 add_library(mta_net_open STATIC
     net/src/open_bitstream.cpp
     net/src/open_client_net.cpp
@@ -103,6 +135,7 @@ target_include_directories(mta_net_open PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/net/include"
 )
 target_include_directories(mta_net_open SYSTEM PUBLIC
+    "${MTA_COMPAT_SDK_DIR}"
     "${MTA_BLUE_DIR}/Shared/sdk"
     "${MTA_BLUE_DIR}/Client/sdk"
     "${MTA_BLUE_DIR}/Server/sdk"
@@ -113,7 +146,7 @@ if(WIN32)
     target_link_libraries(mta_net_open PUBLIC ws2_32)
 endif()
 
-# 7. Couche d'adaptation Android pour Client/sdk/game/CGame.h
+# 8. Couche d'adaptation Android pour Client/sdk/game/CGame.h
 add_library(mta_game_android STATIC
     game_android/src/android_game_backend.cpp
 )
@@ -122,6 +155,7 @@ target_include_directories(mta_game_android PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/game_android/include"
 )
 target_include_directories(mta_game_android SYSTEM PUBLIC
+    "${MTA_COMPAT_SDK_DIR}"
     "${MTA_BLUE_DIR}/Client/sdk"
     "${MTA_BLUE_DIR}/Shared/sdk"
     "${MTA_BLUE_DIR}/Shared/mods/deathmatch/logic"

@@ -20,8 +20,6 @@ jobs:
     name: "Compilation Serveur Officiel upstream/mtasa-blue (Linux x64)"
     runs-on: ubuntu-latest
     timeout-minutes: 35
-    container:
-      image: docker://ghcr.io/multitheftauto/mtasa-blue-build:latest
 
     steps:
       - name: "Récupérer le dépôt Git et le sous-module officiel mtasa-blue"
@@ -29,12 +27,16 @@ jobs:
         with:
           submodules: true
 
-      - name: "Compiler le véritable serveur Linux x64 upstream/mtasa-blue"
+      - name: "Compiler le véritable serveur Linux x64 upstream/mtasa-blue via l'image officielle MTA"
         shell: bash
         run: |
           set -euo pipefail
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}/upstream/mtasa-blue:/build" \
+            -w /build \
+            ghcr.io/multitheftauto/mtasa-blue-build:latest \
+            --arch=x64
           cd upstream/mtasa-blue
-          /docker-entrypoint.sh --arch=x64
           echo "=== Binaires réels du serveur MTA:SA compilés ==="
           find Bin -maxdepth 4 -type f -ls
           test -f Bin/server/mta-server64 || { echo "::error::mta-server64 absent"; exit 1; }

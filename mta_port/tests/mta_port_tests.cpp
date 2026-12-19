@@ -157,8 +157,8 @@ void testMtaXmlModule() {
 }
 
 void testMtaLua51Vm() {
-    // Real upstream/mtasa-blue/vendor/lua (Lua 5.1.5 VM)
-    lua_State* L = luaL_newstate();
+    // Real upstream/mtasa-blue/vendor/lua (Lua 5.1.5 VM — signature MTA luaL_newstate(void* mtasaowner))
+    lua_State* L = luaL_newstate(nullptr);
     check(L != nullptr, "mtasa-blue vendor/lua 5.1 luaL_newstate()");
     if (!L) return;
     luaL_openlibs(L);

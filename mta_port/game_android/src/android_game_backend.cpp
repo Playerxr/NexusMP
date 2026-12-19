@@ -186,9 +186,9 @@ MtaPortDiagnostics MtaAndroidGameBackend::runSelfDiagnostics(const std::string& 
         }
     }
 
-    // 3. Test réel upstream/mtasa-blue/vendor/lua (Lua 5.1.5 VM)
+    // 3. Test réel upstream/mtasa-blue/vendor/lua (Lua 5.1.5 VM — signature MTA luaL_newstate(void* mtasaowner))
     {
-        lua_State* L = luaL_newstate();
+        lua_State* L = luaL_newstate(nullptr);
         if (L) {
             luaL_openlibs(L);
             const int status = luaL_dostring(L, "local t = {10, 20, 12}; local a,b,c = unpack(t); return a + b + c");

@@ -156,7 +156,7 @@ const SPacketStat* OpenMtaServerNet::GetPacketStats() {
 
 bool OpenMtaServerNet::GetBandwidthStatistics(SBandwidthStatistics* pDest) {
     if (!pDest) return false;
-    std::memset(pDest, 0, sizeof(*pDest));
+    *pDest = SBandwidthStatistics{};
     pDest->llOutgoingUDPByteCount = static_cast<long long>(m_stats.bytesSent);
     pDest->llIncomingUDPByteCount = static_cast<long long>(m_stats.bytesReceived);
     pDest->llOutgoingUDPPacketCount = static_cast<long long>(m_stats.packetsSent);
@@ -230,9 +230,9 @@ bool OpenMtaServerNet::SendPacket(unsigned char ucPacketID, const NetServerPlaye
 
     if (bBroadcast) {
         bool anyOk = false;
-        for (const auto& [peer, _] : m_clientVersions) {
-            if (peer != playerID) {
-                anyOk = sendFrameToPeer(peer, frame.data(), frame.size()) || anyOk;
+        for (const auto& entry : m_clientVersions) {
+            if (entry.first != playerID) {
+                anyOk = sendFrameToPeer(entry.first, frame.data(), frame.size()) || anyOk;
             }
         }
         return anyOk;

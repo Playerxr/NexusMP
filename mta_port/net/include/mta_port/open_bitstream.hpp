@@ -104,14 +104,12 @@ public:
     unsigned char* GetData() const override;
     unsigned short Version() const override;
 
-    // Bring base template/convenience overloads into scope (WriteBits<T>, ReadBits<T>, Write(ElementID), etc.)
+    // Bring public base template/convenience overloads into scope (WriteBits<T>, ReadBits<T>, Write(ElementID), etc.)
     using NetBitStreamInterface::Read;
     using NetBitStreamInterface::ReadBit;
     using NetBitStreamInterface::ReadBits;
-    using NetBitStreamInterface::ReadCompressed;
     using NetBitStreamInterface::Write;
     using NetBitStreamInterface::WriteBits;
-    using NetBitStreamInterface::WriteCompressed;
 
 private:
     template <typename T>
