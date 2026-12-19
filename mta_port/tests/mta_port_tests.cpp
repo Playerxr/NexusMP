@@ -51,6 +51,14 @@ void StopLoopbackMtaServer();
 unsigned short StartProtocolHandshakeServer();
 void PulseProtocolHandshakeServer();
 bool VerifyProtocolHandshakeServer(std::string& outNick, std::string& outCmd);
+bool VerifyProtocolSyncAndEventsServer(
+    unsigned char& outTimeCtx,
+    float& outX,
+    float& outY,
+    float& outZ,
+    std::string& outEvName,
+    unsigned int& outEvSrcId,
+    std::string& outEvArg0);
 void StopProtocolHandshakeServer();
 }  // namespace mta_port::tests
 
@@ -354,19 +362,55 @@ void testRealMtaProtocolHandshakeE2E() {
           "MtaClientSession::connect() initiated PACKET_ID_PLAYER_JOIN");
 
     bool cmdSent = false;
+    bool syncAndEventSent = false;
     bool gotWelcome = false;
     bool gotCmdReply = false;
-    for (int i = 0; i < 80; ++i) {
+    bool gotLuaEvtAck = false;
+    bool gotVehicle411 = false;
+    bool gotServerLuaEvent = false;
+    bool gotSpawnPoint = false;
+    for (int i = 0; i < 120; ++i) {
         mta_port::tests::PulseProtocolHandshakeServer();
         session.pulse();
         if (session.status() == mta_port::client_logic::MtaSessionStatus::JOINED && !cmdSent) {
             cmdSent = session.sendCommand("pingmta");
         }
+        const auto sp = session.consumePendingSpawnPoint();
+        if (sp.valid && std::fabs(sp.x - 2495.0f) < 0.5f && std::fabs(sp.y + 1686.0f) < 0.5f) {
+            gotSpawnPoint = true;
+        }
+        if (!gotVehicle411) {
+            for (const auto& e : session.syncedWorldEntities()) {
+                if (e.elementId == 200u && e.type == eClientEntityType::VEHICLE &&
+                    e.modelId == 411u && e.colorR == 220u && e.colorG == 40u && e.colorB == 60u &&
+                    std::fabs(e.x - 2492.0f) < 0.2f && std::fabs(e.y + 1675.0f) < 0.2f) {
+                    gotVehicle411 = true;
+                    break;
+                }
+            }
+        }
+        if (!gotServerLuaEvent) {
+            for (const auto& ev : session.recentLuaEvents()) {
+                if (ev.eventName == "onNexusServerReady" && ev.args.size() == 2u &&
+                    ev.args[0] == "GroveStreetRP" && ev.args[1] == "411") {
+                    gotServerLuaEvent = true;
+                    break;
+                }
+            }
+        }
+        if (gotSpawnPoint && gotVehicle411 && !syncAndEventSent) {
+            session.sendPlayerPureSync(2498.0f, -1680.0f, 14.0f, 0.5f);
+            session.sendServerEvent("onNexusRadialAction", ElementID(200u), {"veh_lock", "411"});
+            syncAndEventSent = true;
+        }
         for (const auto& line : session.chatLog()) {
             if (line.text == "WELCOME:AndroidTester") gotWelcome = true;
             if (line.text == "CMD_REPLY:pingmta") gotCmdReply = true;
+            if (line.text == "LUA_EVT_ACK:onNexusRadialAction:veh_lock") gotLuaEvtAck = true;
         }
-        if (gotWelcome && gotCmdReply && session.resourceManager().findByName("nexus_probe") != nullptr) {
+        if (gotWelcome && gotCmdReply && gotLuaEvtAck && gotServerLuaEvent &&
+            session.elements().findById(ElementID(200u)) == nullptr &&
+            session.resourceManager().findByName("nexus_probe") != nullptr) {
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -386,6 +430,26 @@ void testRealMtaProtocolHandshakeE2E() {
           "MtaClientSession decoded PACKET_ID_RESOURCE_START ('nexus_probe')");
     check(gotWelcome && gotCmdReply,
           "MtaClientSession decoded PACKET_ID_CHAT_ECHO welcome & command reply");
+    check(gotSpawnPoint && session.localSyncTimeContext() == 3u,
+          "MtaClientSession decoded PACKET_ID_PLAYER_SPAWN (pos + syncTimeContext=3)");
+    check(gotVehicle411,
+          "MtaClientSession decoded multi-entity PACKET_ID_ENTITY_ADD (DUMMY + Infernus 411 RGB)");
+    check(gotServerLuaEvent,
+          "MtaClientSession decoded server->client PACKET_ID_LUA_EVENT ('onNexusServerReady')");
+
+    unsigned char srvTimeCtx = 0;
+    float srvX = 0.0f, srvY = 0.0f, srvZ = 0.0f;
+    std::string srvEvName, srvEvArg0;
+    unsigned int srvEvSrc = 0;
+    check(mta_port::tests::VerifyProtocolSyncAndEventsServer(
+              srvTimeCtx, srvX, srvY, srvZ, srvEvName, srvEvSrc, srvEvArg0) &&
+              srvTimeCtx == 3u && std::fabs(srvX - 2498.0f) < 0.1f &&
+              std::fabs(srvY + 1680.0f) < 0.1f && std::fabs(srvZ - 14.0f) < 0.1f &&
+              srvEvName == "onNexusRadialAction" && srvEvSrc == 200u && srvEvArg0 == "veh_lock",
+          "Server decoded client PACKET_ID_PLAYER_PURESYNC + PACKET_ID_LUA_EVENT('onNexusRadialAction')");
+    check(gotLuaEvtAck && session.elements().findById(ElementID(200u)) == nullptr &&
+              session.stats().entitiesRemoved >= 1u,
+          "MtaClientSession decoded PACKET_ID_ENTITY_REMOVE and removed vehicle #200 cleanly");
 
     session.disconnect();
     mta_port::tests::StopProtocolHandshakeServer();

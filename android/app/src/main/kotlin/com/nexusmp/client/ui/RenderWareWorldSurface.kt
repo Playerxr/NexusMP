@@ -7,6 +7,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -22,6 +24,7 @@ import kotlinx.coroutines.delay
 import org.json.JSONObject
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+import kotlin.math.sqrt
 
 private data class SanAndreasLandmark(
     val label: String,
@@ -29,6 +32,17 @@ private data class SanAndreasLandmark(
     val y: Float,
     val z: Float,
     val yaw: Float
+)
+
+private data class SyncedEntityUi(
+    val id: Long,
+    val type: String,
+    val model: Int,
+    val name: String,
+    val x: Double,
+    val y: Double,
+    val z: Double,
+    val distanceMeters: Double
 )
 
 private val kSanAndreasLandmarks = listOf(
@@ -39,9 +53,54 @@ private val kSanAndreasLandmarks = listOf(
     SanAndreasLandmark("Las Venturas", 2036.0f, 1343.0f, 18.0f, 90.0f)
 )
 
+private fun buildRadialSlicesForTarget(target: SyncedEntityUi?): Pair<String, List<RadialSliceUiModel>> {
+    val items: List<Triple<String, String, String>> = when (target?.type) {
+        "vehicle" -> listOf(
+            Triple("veh_lock", "Verrouiller", "#F59E0B"),
+            Triple("veh_engine", "Moteur", "#10B981"),
+            Triple("veh_lights", "Phares", "#38BDF8"),
+            Triple("veh_trunk", "Coffre", "#A855F7"),
+            Triple("veh_inspect", "Inspecter", "#EC4899")
+        )
+        "player", "ped" -> listOf(
+            Triple("player_greet", "Saluer", "#38BDF8"),
+            Triple("player_trade", "Échanger", "#10B981"),
+            Triple("player_id", "Identité", "#F59E0B"),
+            Triple("player_heal", "Soigner", "#EF4444")
+        )
+        else -> listOf(
+            Triple("cmd:checkpos", "Position", "#38BDF8"),
+            Triple("cmd:pingmta", "Ping MTA", "#10B981"),
+            Triple("player_wave", "Saluer", "#A855F7"),
+            Triple("player_inventory", "Inventaire", "#F59E0B")
+        )
+    }
+
+    val title = when (target?.type) {
+        "vehicle" -> "Véhicule #${target.id}"
+        "player" -> target.name.ifBlank { "Joueur #${target.id}" }
+        "ped" -> "PNJ #${target.id}"
+        else -> "Actions MTA"
+    }
+
+    val step = 360f / items.size.toFloat()
+    val slices = items.mapIndexed { idx, (id, label, accent) ->
+        RadialSliceUiModel(
+            id = id,
+            label = label,
+            accentHex = accent,
+            enabled = true,
+            isSubmenu = false,
+            startDeg = idx * step,
+            endDeg = (idx + 1) * step
+        )
+    }
+    return title to slices
+}
+
 /**
- * Vue OpenGL ES 3.0 plein écran pour le moteur RenderWare open-source (IMG/IDE/IPL/DFF/TexDB).
- * Rend uniquement les véritables fichiers San Andreas fournis/extraits par l'utilisateur.
+ * Vue OpenGL ES 3.0 plein écran pour le moteur RenderWare open-source (IMG/IDE/IPL/DFF/TexDB)
+ * couplée en temps réel à la session multijoueur MTA:SA (PURESYNC, ENTITY_ADD, CHAT, LUA_EVENT).
  * Zéro cube provisoire / zéro asset propriétaire embarqué.
  */
 @Composable
@@ -50,20 +109,41 @@ fun RenderWareWorldScreen(
     onBack: () -> Unit
 ) {
     var statsJson by remember { mutableStateOf("{}") }
+    var sessionJson by remember { mutableStateOf("{\"status\":\"DISCONNECTED\"}") }
     var verticalDir by remember { mutableFloatStateOf(0f) }
     var joyX by remember { mutableFloatStateOf(0f) }
     var joyY by remember { mutableFloatStateOf(0f) }
+
+    var showChatInput by remember { mutableStateOf(false) }
+    var chatDraft by remember { mutableStateOf("") }
+    var showRadialMenu by remember { mutableStateOf(false) }
+    var radialTarget by remember { mutableStateOf<SyncedEntityUi?>(null) }
+    var radialHighlight by remember { mutableIntStateOf(-1) }
+    var actionFeedback by remember { mutableStateOf("") }
 
     LaunchedEffect(joyX, joyY, verticalDir) {
         MtaNativeBridge.nativeRwSetMoveInput(joyX, joyY, verticalDir)
     }
 
+    // Boucle de synchro temps réel (20 Hz) : pulse réseau + entités dynamiques GLES3 + PURESYNC TX
     LaunchedEffect(Unit) {
+        var tick = 0
         while (true) {
             runCatching {
-                statsJson = MtaNativeBridge.nativeRwGetStatsJson()
+                sessionJson = MtaNativeBridge.nativeMtaSyncWorldStep()
+                if (tick % 4 == 0) {
+                    statsJson = MtaNativeBridge.nativeRwGetStatsJson()
+                }
             }
-            delay(200L)
+            tick++
+            delay(50L)
+        }
+    }
+
+    LaunchedEffect(actionFeedback) {
+        if (actionFeedback.isNotEmpty()) {
+            delay(2600L)
+            actionFeedback = ""
         }
     }
 
@@ -81,6 +161,7 @@ fun RenderWareWorldScreen(
     val tris = rend?.optInt("triangles_rendered", 0) ?: 0
     val draws = rend?.optInt("draw_calls", 0) ?: 0
     val visible = rend?.optInt("instances_visible", 0) ?: 0
+    val dynRendered = rend?.optInt("dynamic_entities_rendered", 0) ?: 0
     val gpuMeshes = rend?.optInt("gpu_meshes", 0) ?: 0
     val gpuTex = rend?.optInt("gpu_textures", 0) ?: 0
     val camX = rend?.optDouble("cam_x", 2495.0) ?: 2495.0
@@ -88,6 +169,84 @@ fun RenderWareWorldScreen(
     val camZ = rend?.optDouble("cam_z", 17.5) ?: 17.5
     val totalInst = streamer?.optInt("map_instances", 0) ?: 0
     val totalTexDb = streamer?.optInt("texdb_textures", 0) ?: 0
+
+    // Session MTA temps réel (entités synchronisées + chat serveur)
+    val sessObj = remember(sessionJson) { runCatching { JSONObject(sessionJson) }.getOrNull() }
+    val mtaStatus = sessObj?.optString("status", "DISCONNECTED") ?: "DISCONNECTED"
+    val mtaJoined = (mtaStatus == "JOINED")
+    val mtaServerName = sessObj?.optString("server_name", "") ?: ""
+    val pureSyncTx = sessObj?.optLong("puresyncs_sent", 0L) ?: 0L
+    val luaEvRx = sessObj?.optLong("lua_events_received", 0L) ?: 0L
+
+    val syncedEntities = remember(sessionJson, camX, camY, camZ) {
+        buildList {
+            val arr = sessObj?.optJSONArray("entities")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val e = arr.optJSONObject(i) ?: continue
+                    val ex = e.optDouble("x", 0.0)
+                    val ey = e.optDouble("y", 0.0)
+                    val ez = e.optDouble("z", 0.0)
+                    val dx = ex - camX
+                    val dy = ey - camY
+                    val dz = ez - camZ
+                    add(
+                        SyncedEntityUi(
+                            id = e.optLong("id", -1L),
+                            type = e.optString("type", "unknown"),
+                            model = e.optInt("model", 0),
+                            name = e.optString("name", ""),
+                            x = ex,
+                            y = ey,
+                            z = ez,
+                            distanceMeters = sqrt(dx * dx + dy * dy + dz * dz)
+                        )
+                    )
+                }
+            }
+        }.sortedBy { it.distanceMeters }
+    }
+
+    val vehicleCount = syncedEntities.count { it.type == "vehicle" }
+    val remotePlayerCount = syncedEntities.count { it.type == "player" }
+    val nearestInteractive = syncedEntities.firstOrNull {
+        (it.type == "vehicle" || it.type == "player" || it.type == "ped") && it.distanceMeters <= 18.0
+    }
+
+    val recentChat = remember(sessionJson) {
+        buildList {
+            val arr = sessObj?.optJSONArray("chat")
+            if (arr != null) {
+                val start = (arr.length() - 5).coerceAtLeast(0)
+                for (i in start until arr.length()) {
+                    val line = arr.optJSONObject(i)?.optString("text", "").orEmpty()
+                    if (line.isNotEmpty()) add(line)
+                }
+            }
+        }
+    }
+
+    fun dispatchRadialAction(slice: RadialSliceUiModel, target: SyncedEntityUi?) {
+        if (slice.id.startsWith("cmd:")) {
+            val cmd = slice.id.removePrefix("cmd:")
+            val ok = MtaNativeBridge.nativeMtaSendCommand(cmd)
+            actionFeedback = if (ok) "Commande /$cmd envoyée" else "Connectez-vous à un serveur MTA"
+        } else {
+            val srcId = target?.id ?: -1L
+            val arg2 = (target?.model ?: 0).toString()
+            val ok = MtaNativeBridge.nativeMtaSendServerEvent(
+                "onNexusRadialAction",
+                srcId,
+                slice.id,
+                arg2
+            )
+            actionFeedback = if (ok) {
+                "LUA_EVENT ${slice.label} -> #${if (srcId >= 0) srcId else "local"}"
+            } else {
+                "Action ${slice.label} (hors-ligne)"
+            }
+        }
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         // Surface matérielle OpenGL ES 3.0 native
@@ -119,24 +278,26 @@ fun RenderWareWorldScreen(
             }
         )
 
-        // Zone tactile caméra (moitié droite de l'écran)
-        Box(
-            modifier = Modifier
-                .fillMaxHeight()
-                .fillMaxWidth(0.58f)
-                .align(Alignment.CenterEnd)
-                .pointerInput(Unit) {
-                    detectDragGestures { change, dragAmount ->
-                        change.consume()
-                        MtaNativeBridge.nativeRwAddLookDelta(
-                            -dragAmount.x * 0.22f,
-                            -dragAmount.y * 0.18f
-                        )
+        // Zone tactile caméra (moitié droite de l'écran, désactivée pendant la roue radiale)
+        if (!showRadialMenu) {
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .fillMaxWidth(0.58f)
+                    .align(Alignment.CenterEnd)
+                    .pointerInput(Unit) {
+                        detectDragGestures { change, dragAmount ->
+                            change.consume()
+                            MtaNativeBridge.nativeRwAddLookDelta(
+                                -dragAmount.x * 0.22f,
+                                -dragAmount.y * 0.18f
+                            )
+                        }
                     }
-                }
-        )
+            )
+        }
 
-        // Bandeau HUD supérieur : vraie zone CZoneNames + télémétrie GPU RenderWare
+        // Bandeau HUD supérieur : vraie zone CZoneNames + télémétrie GPU RenderWare + état MTA live
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -144,32 +305,76 @@ fun RenderWareWorldScreen(
                 .safeDrawingPadding()
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            verticalAlignment = Alignment.Top
         ) {
-            Column(
-                modifier = Modifier
-                    .background(Color(0xB8090D16), RoundedCornerShape(10.dp))
-                    .padding(horizontal = 12.dp, vertical = 6.dp)
-            ) {
-                Text(
-                    text = "$zoneName • $cityName (CZoneNames MTA)",
-                    color = Color(0xFF38BDF8),
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.ExtraBold
-                )
-                Text(
-                    text = "Pos (${camX.toInt()}, ${camY.toInt()}, ${camZ.toInt()}) • Obj $visible/$totalInst • $tris tris ($draws draws) • GPU $gpuMeshes DFF / $gpuTex/$totalTexDb Tex",
-                    color = Color(0xFFE2E8F0),
-                    fontSize = 10.sp
-                )
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Column(
+                    modifier = Modifier
+                        .background(Color(0xC8090D16), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = "$zoneName • $cityName" + if (mtaJoined) {
+                            "  |  MTA LIVE: ${mtaServerName.ifBlank { "Serveur" }}"
+                        } else {
+                            "  |  Exploration locale"
+                        },
+                        color = if (mtaJoined) Color(0xFF4ADE80) else Color(0xFF38BDF8),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                    Text(
+                        text = "Pos (${camX.toInt()}, ${camY.toInt()}, ${camZ.toInt()}) • Map $visible/$totalInst • Dyn $dynRendered (Véh $vehicleCount, J $remotePlayerCount) • $tris tris ($draws)",
+                        color = Color(0xFFE2E8F0),
+                        fontSize = 10.sp
+                    )
+                    Text(
+                        text = "GPU $gpuMeshes DFF / $gpuTex/$totalTexDb Tex • Sync TX $pureSyncTx • LuaEv RX $luaEvRx",
+                        color = Color(0xFF94A3B8),
+                        fontSize = 9.sp
+                    )
+                }
+
+                // Flux chat serveur MTA compact (5 dernières lignes)
+                if (recentChat.isNotEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .widthIn(max = 360.dp)
+                            .background(Color(0x99090D16), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        recentChat.forEach { msg ->
+                            Text(
+                                text = msg,
+                                color = Color(0xFFF8FAFC),
+                                fontSize = 10.sp,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
             }
 
-            Button(
-                onClick = onBack,
-                shape = RoundedCornerShape(10.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xCCDC2626))
-            ) {
-                Text("Retour", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Button(
+                    onClick = { showChatInput = !showChatInput },
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (showChatInput) Color(0xFF0284C7) else Color(0xCC1E293B)
+                    )
+                ) {
+                    Text("Chat", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                }
+                Button(
+                    onClick = onBack,
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xCCDC2626))
+                ) {
+                    Text("Retour", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                }
             }
         }
 
@@ -189,6 +394,105 @@ fun RenderWareWorldScreen(
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xB81E293B))
                 ) {
                     Text(lm.label, color = Color(0xFFF8FAFC), fontSize = 10.sp)
+                }
+            }
+        }
+
+        // Barre de saisie chat / commande MTA (si ouverte)
+        if (showChatInput) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .safeDrawingPadding()
+                    .padding(top = 100.dp, start = 16.dp, end = 16.dp)
+                    .background(Color(0xEE0F172A), RoundedCornerShape(12.dp))
+                    .padding(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = chatDraft,
+                    onValueChange = { chatDraft = it },
+                    placeholder = { Text("Message ou /commande MTA...", fontSize = 12.sp, color = Color(0xFF94A3B8)) },
+                    singleLine = true,
+                    modifier = Modifier.width(260.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = Color.White,
+                        focusedBorderColor = Color(0xFF38BDF8),
+                        unfocusedBorderColor = Color(0xFF334155)
+                    )
+                )
+                Button(
+                    onClick = {
+                        val trimmed = chatDraft.trim()
+                        if (trimmed.isNotEmpty()) {
+                            MtaNativeBridge.nativeMtaSendChatMessage(trimmed)
+                            chatDraft = ""
+                            showChatInput = false
+                        }
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF10B981))
+                ) {
+                    Text("Envoyer", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
+            }
+        }
+
+        // Feedback rapide après déclenchement d'un PACKET_ID_LUA_EVENT radial
+        if (actionFeedback.isNotEmpty()) {
+            Text(
+                text = actionFeedback,
+                color = Color(0xFF4ADE80),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .safeDrawingPadding()
+                    .padding(bottom = 78.dp)
+                    .background(Color(0xDD0B1120), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 14.dp, vertical = 6.dp)
+            )
+        }
+
+        // Bouton d'interaction contextuelle (véhicule/joueur MTA proche ou Actions générales)
+        Row(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .safeDrawingPadding()
+                .padding(bottom = 18.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (nearestInteractive != null) {
+                val distLabel = String.format(java.util.Locale.US, "%.1fm", nearestInteractive.distanceMeters)
+                val targetLabel = when (nearestInteractive.type) {
+                    "vehicle" -> "Véhicule #${nearestInteractive.id} (M${nearestInteractive.model}) • $distLabel"
+                    "player" -> "${nearestInteractive.name.ifBlank { "Joueur #${nearestInteractive.id}" }} • $distLabel"
+                    else -> "PNJ #${nearestInteractive.id} • $distLabel"
+                }
+                Button(
+                    onClick = {
+                        radialTarget = nearestInteractive
+                        radialHighlight = -1
+                        showRadialMenu = true
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xE6F59E0B))
+                ) {
+                    Text("Interagir : $targetLabel", color = Color(0xFF090D16), fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
+                }
+            } else {
+                Button(
+                    onClick = {
+                        radialTarget = null
+                        radialHighlight = -1
+                        showRadialMenu = true
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xCC0284C7))
+                ) {
+                    Text("Roue d'actions MTA", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                 }
             }
         }
@@ -219,7 +523,7 @@ fun RenderWareWorldScreen(
             horizontalAlignment = Alignment.End
         ) {
             Text(
-                text = "Glisser à droite : caméra • Racine : ${dataRootPath.takeLast(28)}",
+                text = "Glisser à droite : caméra • Racine : ${dataRootPath.takeLast(26)}",
                 color = Color(0xFFCBD5E1),
                 fontSize = 10.sp,
                 modifier = Modifier
@@ -244,6 +548,79 @@ fun RenderWareWorldScreen(
                     )
                 ) {
                     Text("Descendre -Z", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+
+        // Overlay Roue Radiale Contextuelle -> émet de vrais PACKET_ID_LUA_EVENT vers mta-server64
+        if (showRadialMenu) {
+            val (wheelTitle, wheelSlices) = remember(radialTarget) {
+                buildRadialSlicesForTarget(radialTarget)
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0x8804070F)),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    RadialMenuOverlay(
+                        title = wheelTitle,
+                        slices = wheelSlices,
+                        highlightedIndex = radialHighlight,
+                        deadzoneRatio = 0.28f,
+                        surfaceHex = "#CC101524",
+                        primaryHex = "#38BDF8",
+                        diameter = 260.dp,
+                        onTouchVectorChanged = { dx, dy ->
+                            radialHighlight = computeRadialHighlightIndex(
+                                dxNorm = dx,
+                                dyNorm = dy,
+                                deadzoneRatio = 0.28f,
+                                sliceCount = wheelSlices.size
+                            )
+                        },
+                        onTouchReleased = {
+                            val idx = radialHighlight
+                            showRadialMenu = false
+                            radialHighlight = -1
+                            if (idx in wheelSlices.indices) {
+                                dispatchRadialAction(wheelSlices[idx], radialTarget)
+                            }
+                        }
+                    )
+
+                    // Accès direct par tap rapide (pratique sur petit écran) + fermer
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        wheelSlices.forEach { slice ->
+                            Button(
+                                onClick = {
+                                    showRadialMenu = false
+                                    radialHighlight = -1
+                                    dispatchRadialAction(slice, radialTarget)
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                shape = RoundedCornerShape(8.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xDD1E293B))
+                            ) {
+                                Text(slice.label, color = Color.White, fontSize = 11.sp)
+                            }
+                        }
+                        Button(
+                            onClick = {
+                                showRadialMenu = false
+                                radialHighlight = -1
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            shape = RoundedCornerShape(8.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xCCDC2626))
+                        ) {
+                            Text("Fermer", color = Color.White, fontSize = 11.sp)
+                        }
+                    }
                 }
             }
         }

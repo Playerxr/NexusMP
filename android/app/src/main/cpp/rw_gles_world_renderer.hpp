@@ -21,6 +21,16 @@
 
 namespace mta_port::android_gl {
 
+// Entité dynamique synchronisée depuis mta-server64 (véhicule, joueur distant, ped, objet)
+struct DynamicRenderEntity {
+    uint32_t elementId{0};
+    uint16_t modelId{0};
+    uint8_t entityType{0};  // 1=PLAYER, 2=VEHICLE, 3=OBJECT, 14=PED, 23=BUILDING
+    float x{0.0f}, y{0.0f}, z{0.0f};
+    float rotDegX{0.0f}, rotDegY{0.0f}, rotDegZ{0.0f};
+    float tintR{1.0f}, tintG{1.0f}, tintB{1.0f};
+};
+
 class RwGlesWorldRenderer {
 public:
     RwGlesWorldRenderer() = default;
@@ -44,11 +54,15 @@ public:
     void addLookDelta(float deltaYawDeg, float deltaPitchDeg);
     void teleportTo(float x, float y, float z, float yawDeg = 0.0f);
 
+    // Entités dynamiques temps réel issues de MtaClientSession (véhicules, joueurs distants, objets)
+    void setDynamicEntities(std::vector<DynamicRenderEntity> entities);
+
     // Télémétrie JSON (zone San Andreas, caméra, stats streaming GPU/RenderWare)
     std::string buildRendererSnapshotJson() const;
 
-    // Position courante de la caméra dans le repère San Andreas (Z-up)
+    // Position et orientation courantes de la caméra dans le repère San Andreas (Z-up)
     void getCameraPosition(float& outX, float& outY, float& outZ) const;
+    void getCameraState(float& outX, float& outY, float& outZ, float& outYawDeg, float& outPitchDeg) const;
 
 private:
     struct GpuSubMesh {
@@ -92,6 +106,7 @@ private:
     float m_lastQueryZ{1e9f};
     bool m_forceRequery{true};
     std::vector<mta_port::rw::RwMapInstance> m_visibleInstances;
+    std::vector<DynamicRenderEntity> m_dynamicEntities;
 
     // État GLES 3.0 (accédé uniquement depuis le thread GL)
     int m_viewportW{1280};
@@ -113,6 +128,7 @@ private:
     uint32_t m_lastDrawCalls{0};
     uint32_t m_lastTrianglesRendered{0};
     uint32_t m_lastInstancesVisible{0};
+    uint32_t m_lastDynamicRendered{0};
     double m_lastFrameTimeSec{0.0};
 };
 

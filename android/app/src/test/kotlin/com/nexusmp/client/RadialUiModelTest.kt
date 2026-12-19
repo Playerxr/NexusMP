@@ -2,6 +2,7 @@ package com.nexusmp.client
 
 import androidx.compose.ui.graphics.Color
 import com.nexusmp.client.ui.RadialSliceUiModel
+import com.nexusmp.client.ui.computeRadialHighlightIndex
 import com.nexusmp.client.ui.parseHexColor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -44,5 +45,14 @@ class RadialUiModelTest {
         )
         assertTrue(slice.endDeg > slice.startDeg)
         assertEquals("Clés", slice.label)
+    }
+
+    @Test
+    fun computeRadialHighlightIndex_respectsDeadzoneAndClockwiseSectors() {
+        assertEquals(-1, computeRadialHighlightIndex(0.05f, -0.05f, 0.28f, 4))
+        assertEquals(0, computeRadialHighlightIndex(0.2f, -0.8f, 0.28f, 4))  // Top-right (0..90 deg)
+        assertEquals(1, computeRadialHighlightIndex(0.8f, 0.2f, 0.28f, 4))   // Bottom-right (90..180 deg)
+        assertEquals(2, computeRadialHighlightIndex(-0.2f, 0.8f, 0.28f, 4))  // Bottom-left (180..270 deg)
+        assertEquals(3, computeRadialHighlightIndex(-0.8f, -0.2f, 0.28f, 4)) // Top-left (270..360 deg)
     }
 }

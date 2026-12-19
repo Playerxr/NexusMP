@@ -7,13 +7,16 @@
  *****************************************************************************/
 #include "mta_port/open_server_net.hpp"
 
+#define MTA_CLIENT 1
 #include <enums/HTTPDownloadType.h>
 #include <net/Packets.h>
+#include <net/SyncStructures.h>
 #include <version.h>
 
 #include <cstring>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace mta_port::tests {
 
@@ -136,8 +139,15 @@ struct HandshakeServerState {
     bool gotInGameNotice{false};
     bool gotInitialDataStream{false};
     bool gotCommand{false};
+    bool gotPureSync{false};
+    bool gotLuaEvent{false};
+    unsigned char lastPureSyncTimeCtx{0};
+    float lastSyncX{0.0f}, lastSyncY{0.0f}, lastSyncZ{0.0f};
     std::string clientNick;
     std::string lastCommand;
+    std::string lastLuaEventName;
+    unsigned int lastLuaEventSourceId{0};
+    std::string lastLuaEventArg0;
 };
 
 static HandshakeServerState gHsState{};
@@ -255,10 +265,201 @@ static bool OnHandshakePacket(
                     peer, resBs, false, PACKET_PRIORITY_HIGH, PACKET_RELIABILITY_RELIABLE_ORDERED);
                 gHsState.server->DeallocateNetServerBitStream(resBs);
 
+                // Envoie PACKET_ID_PLAYER_SPAWN (timeContext = 3)
+                NetBitStreamInterface* spawnBs = gHsState.server->AllocateNetServerBitStream(
+                    static_cast<unsigned short>(MTA_DM_BITSTREAM_VERSION));
+                spawnBs->Write(ElementID(42u));
+                spawnBs->Write(static_cast<unsigned char>(0));  // flags
+                spawnBs->Write(2495.0f);
+                spawnBs->Write(-1686.0f);
+                spawnBs->Write(13.5f);
+                spawnBs->Write(180.0f);
+                spawnBs->Write(static_cast<unsigned short>(0));
+                spawnBs->Write(static_cast<unsigned char>(0));
+                spawnBs->Write(static_cast<unsigned short>(0));
+                spawnBs->Write(ElementID(INVALID_ELEMENT_ID));
+                spawnBs->Write(static_cast<unsigned char>(3));  // ucTimeContext
+                gHsState.server->SendPacket(
+                    static_cast<unsigned char>(PACKET_ID_PLAYER_SPAWN),
+                    peer, spawnBs, false, PACKET_PRIORITY_HIGH, PACKET_RELIABILITY_RELIABLE_ORDERED);
+                gHsState.server->DeallocateNetServerBitStream(spawnBs);
+
+                // Envoie PACKET_ID_ENTITY_ADD : 1 DUMMY + 1 VEHICLE Infernus (411)
+                NetBitStreamInterface* entBs = gHsState.server->AllocateNetServerBitStream(
+                    static_cast<unsigned short>(MTA_DM_BITSTREAM_VERSION));
+                entBs->WriteCompressed(static_cast<unsigned int>(2));
+                // Entité 1 : DUMMY (id=101, parent=100)
+                entBs->Write(ElementID(101u));
+                entBs->Write(static_cast<unsigned char>(0));  // DUMMY
+                entBs->Write(ElementID(100u));
+                entBs->Write(static_cast<unsigned char>(0));
+                entBs->WriteCompressed(static_cast<unsigned short>(0));
+                entBs->WriteBit(false);  // attached
+                entBs->WriteBit(true);   // collisions
+                entBs->WriteBit(true);   // callProp
+                entBs->WriteCompressed(static_cast<unsigned int>(0));  // customData
+                entBs->WriteCompressed(static_cast<unsigned short>(0)); // nameLen
+                entBs->Write(static_cast<unsigned char>(1));  // syncTimeCtx
+                const std::string dummyType = "map";
+                entBs->WriteCompressed(static_cast<unsigned short>(dummyType.size()));
+                entBs->Write(dummyType.data(), static_cast<int>(dummyType.size()));
+                entBs->WriteBit(false);  // no pos
+
+                // Entité 2 : VEHICLE Infernus (id=200, model=411, pos=(2492,-1675,13.5), RGB(220,40,60))
+                entBs->Write(ElementID(200u));
+                entBs->Write(static_cast<unsigned char>(2));  // VEHICLE
+                entBs->Write(ElementID(101u));
+                entBs->Write(static_cast<unsigned char>(0));
+                entBs->WriteCompressed(static_cast<unsigned short>(0));
+                entBs->WriteBit(false);
+                entBs->WriteBit(true);
+                entBs->WriteBit(true);
+                entBs->WriteCompressed(static_cast<unsigned int>(0));
+                const std::string vehName = "GroveInfernus";
+                entBs->WriteCompressed(static_cast<unsigned short>(vehName.size()));
+                entBs->Write(vehName.data(), static_cast<int>(vehName.size()));
+                entBs->Write(static_cast<unsigned char>(1));  // syncTimeCtx
+
+                SPositionSync vPos(false);
+                vPos.data.vecPosition = CVector(2492.0f, -1675.0f, 13.5f);
+                entBs->Write(&vPos);
+                SRotationDegreesSync vRot(false);
+                vRot.data.vecRotation = CVector(0.0f, 0.0f, 90.0f);
+                entBs->Write(&vRot);
+                entBs->Write(static_cast<uint16_t>(411u));
+                SVehicleHealthSync vHp{};
+                vHp.data.fValue = 1000.0f;
+                entBs->Write(&vHp);
+                unsigned char blowState = 0;
+                entBs->WriteBits(reinterpret_cast<const char*>(&blowState), 2);
+                unsigned char numColsMinus1 = 0;  // 1 couleur
+                entBs->WriteBits(reinterpret_cast<const char*>(&numColsMinus1), 2);
+                entBs->Write(static_cast<unsigned char>(220));
+                entBs->Write(static_cast<unsigned char>(40));
+                entBs->Write(static_cast<unsigned char>(60));
+                SPaintjobSync pj{};
+                pj.data.ucPaintjob = 3;
+                entBs->Write(&pj);
+                SVehicleDamageSync dmg(true, true, true, true, false);
+                dmg.data = {};
+                entBs->Write(&dmg);
+                entBs->Write(static_cast<unsigned char>(255));
+                entBs->Write(static_cast<unsigned char>(255));
+                SDoorOpenRatioSync door{};
+                door.data.fRatio = 0.0f;
+                for (int d = 0; d < 6; ++d) entBs->Write(&door);
+                entBs->Write(static_cast<unsigned char>(0));  // 0 upgrades
+                const char plate[8] = {'N', 'E', 'X', 'U', 'S', 'M', 'P', 0};
+                entBs->Write(plate, 8);
+                SOverrideLightsSync ol{};
+                ol.data.ucOverride = 0;
+                entBs->Write(&ol);
+                for (int f = 0; f < 12; ++f) entBs->WriteBit(false);
+                SEntityAlphaSync alpha{};
+                alpha.data.ucAlpha = 255;
+                entBs->Write(&alpha);
+                entBs->WriteBit(false);  // headlightColor
+                entBs->WriteBit(false);  // handling
+                entBs->WriteBit(false);  // sirens
+                gHsState.server->SendPacket(
+                    static_cast<unsigned char>(PACKET_ID_ENTITY_ADD),
+                    peer, entBs, false, PACKET_PRIORITY_HIGH, PACKET_RELIABILITY_RELIABLE_ORDERED);
+                gHsState.server->DeallocateNetServerBitStream(entBs);
+
+                // Envoie PACKET_ID_LUA_EVENT ("onNexusServerReady", source=42, args=["GroveStreetRP", 411])
+                NetBitStreamInterface* evBs = gHsState.server->AllocateNetServerBitStream(
+                    static_cast<unsigned short>(MTA_DM_BITSTREAM_VERSION));
+                const std::string evName = "onNexusServerReady";
+                evBs->WriteCompressed(static_cast<unsigned short>(evName.size()));
+                evBs->WriteStringCharacters(std::string_view(evName));
+                evBs->Write(ElementID(42u));
+                evBs->WriteCompressed(static_cast<unsigned int>(2));
+                SLuaTypeSync tStr{};
+                tStr.data.ucType = 4;  // LUA_TSTRING
+                evBs->Write(&tStr);
+                const std::string a0 = "GroveStreetRP";
+                evBs->WriteCompressed(static_cast<unsigned short>(a0.size()));
+                evBs->Write(a0.data(), static_cast<int>(a0.size()));
+                SLuaTypeSync tNum{};
+                tNum.data.ucType = 3;  // LUA_TNUMBER
+                evBs->Write(&tNum);
+                evBs->WriteBit(false);  // int
+                evBs->WriteCompressed(static_cast<int>(411));
+                gHsState.server->SendPacket(
+                    static_cast<unsigned char>(PACKET_ID_LUA_EVENT),
+                    peer, evBs, false, PACKET_PRIORITY_HIGH, PACKET_RELIABILITY_RELIABLE_ORDERED);
+                gHsState.server->DeallocateNetServerBitStream(evBs);
+
                 sendChatEcho(peer, ElementID(42u), "WELCOME:" + gHsState.clientNick);
                 return true;
             }
             return false;
+        }
+        case PACKET_ID_PLAYER_PURESYNC: {
+            unsigned char timeCtx = 0;
+            SFullKeysyncSync keys{};
+            SPlayerPuresyncFlags flags{};
+            SPositionSync pos(false);
+            SPedRotationSync rot{};
+            SPlayerHealthSync hp{};
+            SPlayerArmorSync ar{};
+            SCameraRotationSync camRot{};
+            if (!bs->Read(timeCtx) || !bs->Read(&keys) || !bs->Read(&flags) ||
+                !bs->Read(&pos) || !bs->Read(&rot)) {
+                return false;
+            }
+            if (flags.data.bSyncingVelocity) {
+                SVelocitySync vel{};
+                if (!bs->Read(&vel)) return false;
+            }
+            if (!bs->Read(&hp) || !bs->Read(&ar) || !bs->Read(&camRot)) {
+                return false;
+            }
+            gHsState.gotPureSync = true;
+            gHsState.lastPureSyncTimeCtx = timeCtx;
+            gHsState.lastSyncX = pos.data.vecPosition.fX;
+            gHsState.lastSyncY = pos.data.vecPosition.fY;
+            gHsState.lastSyncZ = pos.data.vecPosition.fZ;
+            return true;
+        }
+        case PACKET_ID_LUA_EVENT: {
+            unsigned short nameLen = 0;
+            std::string evName;
+            ElementID srcId;
+            unsigned int numArgs = 0;
+            if (!bs->ReadCompressed(nameLen) || !bs->ReadStringCharacters(evName, nameLen) ||
+                !bs->Read(srcId) || !bs->ReadCompressed(numArgs)) {
+                return false;
+            }
+            std::string firstArg;
+            for (unsigned int a = 0; a < numArgs; ++a) {
+                SLuaTypeSync tp{};
+                if (!bs->Read(&tp)) return false;
+                if (tp.data.ucType == 4) {
+                    unsigned short sl = 0;
+                    if (!bs->ReadCompressed(sl)) return false;
+                    std::string s(sl, '\0');
+                    if (sl > 0 && !bs->Read(s.data(), sl)) return false;
+                    if (a == 0) firstArg = s;
+                }
+            }
+            gHsState.gotLuaEvent = true;
+            gHsState.lastLuaEventName = evName;
+            gHsState.lastLuaEventSourceId = srcId.Value();
+            gHsState.lastLuaEventArg0 = firstArg;
+            sendChatEcho(peer, ElementID(42u), "LUA_EVT_ACK:" + evName + ":" + firstArg);
+
+            // Teste également PACKET_ID_ENTITY_REMOVE sur le véhicule 200
+            if (evName == "onNexusRadialAction") {
+                NetBitStreamInterface* remBs = gHsState.server->AllocateNetServerBitStream(
+                    static_cast<unsigned short>(MTA_DM_BITSTREAM_VERSION));
+                remBs->Write(ElementID(200u));
+                gHsState.server->SendPacket(
+                    static_cast<unsigned char>(PACKET_ID_ENTITY_REMOVE),
+                    peer, remBs, false, PACKET_PRIORITY_HIGH, PACKET_RELIABILITY_RELIABLE_ORDERED);
+                gHsState.server->DeallocateNetServerBitStream(remBs);
+            }
+            return true;
         }
         case PACKET_ID_COMMAND: {
             const int len = bs->GetNumberOfBytesUsed();
@@ -299,6 +500,24 @@ bool VerifyProtocolHandshakeServer(std::string& outNick, std::string& outCmd) {
     return gHsState.gotJoin && gHsState.gotJoinData &&
            gHsState.gotInGameNotice && gHsState.gotInitialDataStream &&
            gHsState.gotCommand;
+}
+
+bool VerifyProtocolSyncAndEventsServer(
+    unsigned char& outTimeCtx,
+    float& outX,
+    float& outY,
+    float& outZ,
+    std::string& outEvName,
+    unsigned int& outEvSrcId,
+    std::string& outEvArg0) {
+    outTimeCtx = gHsState.lastPureSyncTimeCtx;
+    outX = gHsState.lastSyncX;
+    outY = gHsState.lastSyncY;
+    outZ = gHsState.lastSyncZ;
+    outEvName = gHsState.lastLuaEventName;
+    outEvSrcId = gHsState.lastLuaEventSourceId;
+    outEvArg0 = gHsState.lastLuaEventArg0;
+    return gHsState.gotPureSync && gHsState.gotLuaEvent;
 }
 
 void StopProtocolHandshakeServer() {

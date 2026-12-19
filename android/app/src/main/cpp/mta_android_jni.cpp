@@ -14,9 +14,11 @@
 #include <CVector.h>
 #include <CZoneNames.h>
 
+#include <chrono>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -31,6 +33,8 @@ std::mutex gMtaMutex;
 mta_port::game_android::MtaAndroidGameBackend gGameBackend;
 mta_port::client_logic::MtaClientSession gMtaSession;
 mta_port::android_gl::RwGlesWorldRenderer gRwRenderer;
+std::chrono::steady_clock::time_point gLastPureSyncSent{};
+constexpr float kDegToRad = 3.14159265f / 180.0f;
 
 std::string jstringToStd(JNIEnv* env, jstring jstr) {
     if (!jstr) return {};
@@ -124,6 +128,105 @@ Java_com_nexusmp_client_bridge_MtaNativeBridge_nativeMtaSendCommand(
     std::lock_guard<std::mutex> lock(gMtaMutex);
     const bool ok = gMtaSession.sendCommand(jstringToStd(env, cmd));
     return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_nexusmp_client_bridge_MtaNativeBridge_nativeMtaSendChatMessage(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring message) {
+    std::lock_guard<std::mutex> lock(gMtaMutex);
+    const bool ok = gMtaSession.sendChatMessage(jstringToStd(env, message));
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_nexusmp_client_bridge_MtaNativeBridge_nativeMtaSendServerEvent(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring eventName,
+    jlong sourceElementId,
+    jstring arg1,
+    jstring arg2) {
+    std::lock_guard<std::mutex> lock(gMtaMutex);
+    const std::string ev = jstringToStd(env, eventName);
+    const std::string a1 = jstringToStd(env, arg1);
+    const std::string a2 = jstringToStd(env, arg2);
+    std::vector<std::string> args;
+    if (!a1.empty()) args.push_back(a1);
+    if (!a2.empty()) args.push_back(a2);
+    const ElementID srcId = (sourceElementId >= 0)
+        ? ElementID(static_cast<unsigned int>(sourceElementId))
+        : ElementID(INVALID_ELEMENT_ID);
+    const bool ok = gMtaSession.sendServerEvent(ev, srcId, args);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+// Étape de synchronisation monde 3D <-> session MTA:SA temps réel (~15-20 Hz) :
+//   1. Pulse réseau MTA (PACKET_ID_ENTITY_ADD/REMOVE, PURESYNC, SPAWN, LUA_EVENT, CHAT)
+//   2. Téléporte la caméra sur le point de spawn serveur si PACKET_ID_PLAYER_SPAWN reçu
+//   3. Envoie les entités dynamiques (véhicules/joueurs/objets) au moteur GLES 3.0
+//   4. Envoie PACKET_ID_PLAYER_PURESYNC toutes les ~100 ms avec la position caméra actuelle
+JNIEXPORT jstring JNICALL
+Java_com_nexusmp_client_bridge_MtaNativeBridge_nativeMtaSyncWorldStep(
+    JNIEnv* env,
+    jobject /*thiz*/) {
+    float cx = 0.0f, cy = 0.0f, cz = 0.0f, yawDeg = 0.0f, pitchDeg = 0.0f;
+    gRwRenderer.getCameraState(cx, cy, cz, yawDeg, pitchDeg);
+
+    mta_port::client_logic::PendingSpawnPoint spawn{};
+    std::vector<mta_port::android_gl::DynamicRenderEntity> dynList;
+    std::string snapshotJson;
+
+    {
+        std::lock_guard<std::mutex> lock(gMtaMutex);
+        gMtaSession.pulse();
+        spawn = gMtaSession.consumePendingSpawnPoint();
+
+        const auto synced = gMtaSession.syncedWorldEntities();
+        dynList.reserve(synced.size());
+        for (const auto& e : synced) {
+            if (e.isLocalPlayer) continue;
+            mta_port::android_gl::DynamicRenderEntity d{};
+            d.elementId = e.elementId;
+            d.modelId = e.modelId;
+            d.entityType = static_cast<uint8_t>(e.type);
+            d.x = e.x;
+            d.y = e.y;
+            d.z = e.z;
+            d.rotDegX = e.rotX;
+            d.rotDegY = e.rotY;
+            d.rotDegZ = e.rotZ;
+            d.tintR = static_cast<float>(e.colorR) / 255.0f;
+            d.tintG = static_cast<float>(e.colorG) / 255.0f;
+            d.tintB = static_cast<float>(e.colorB) / 255.0f;
+            dynList.push_back(d);
+        }
+
+        if (gMtaSession.status() == mta_port::client_logic::MtaSessionStatus::JOINED) {
+            const auto now = std::chrono::steady_clock::now();
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - gLastPureSyncSent).count() >= 100) {
+                gLastPureSyncSent = now;
+                const float yawRad = yawDeg * kDegToRad;
+                const float pitchRad = pitchDeg * kDegToRad;
+                gMtaSession.sendPlayerPureSync(
+                    cx, cy, cz - 1.2f,
+                    yawRad,
+                    0.0f, 0.0f, 0.0f,
+                    yawRad, pitchRad,
+                    100.0f, 0.0f);
+            }
+        }
+
+        snapshotJson = gMtaSession.buildSessionSnapshotJson();
+    }
+
+    if (spawn.valid) {
+        gRwRenderer.teleportTo(spawn.x, spawn.y, spawn.z + 1.6f, spawn.rotDeg);
+    }
+    gRwRenderer.setDynamicEntities(std::move(dynList));
+
+    return env->NewStringUTF(snapshotJson.c_str());
 }
 
 JNIEXPORT jstring JNICALL

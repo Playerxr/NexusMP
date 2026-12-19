@@ -20,6 +20,14 @@ object MtaNativeBridge {
     external fun nativeMtaDisconnect()
     external fun nativeMtaPulse()
     external fun nativeMtaSendCommand(commandLine: String): Boolean
+    external fun nativeMtaSendChatMessage(message: String): Boolean
+    external fun nativeMtaSendServerEvent(
+        eventName: String,
+        sourceElementId: Long,
+        arg1: String,
+        arg2: String
+    ): Boolean
+    external fun nativeMtaSyncWorldStep(): String
     external fun nativeMtaGetSessionSnapshotJson(): String
 
     // Moteur RenderWare Open-Source OpenGL ES 3.0 (données légales extraites par l'utilisateur)

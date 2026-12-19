@@ -96,6 +96,7 @@ jobs:
                   <right name="general.ModifyOtherObjects" access="false"></right>
                   <right name="function.outputChatBox" access="true"></right>
                   <right name="command.pingmta" access="true"></right>
+                  <right name="command.checkpos" access="true"></right>
               </acl>
           </acl>
           EOF
@@ -108,11 +109,30 @@ jobs:
           EOF
 
           cat > "${SRV_DIR}/mods/deathmatch/resources/nexus_e2e_probe/server.lua" <<'EOF'
+          local demoVeh = createVehicle(411, 2492.0, -1675.0, 13.5, 0.0, 0.0, 90.0)
+          if demoVeh then
+              setVehicleColor(demoVeh, 220, 40, 60)
+          end
+          addEvent("onNexusRadialAction", true)
+          addEventHandler("onNexusRadialAction", root, function(actionId, targetModel)
+              if client then
+                  local srcModel = getElementModel(source) or 0
+                  outputChatBox(
+                      "RADIAL_LUA_OK:" .. tostring(actionId) .. ":" .. tostring(targetModel) .. ":" .. tostring(srcModel),
+                      client, 0, 220, 255)
+              end
+          end)
           addEventHandler("onPlayerJoin", root, function()
+              spawnPlayer(source, 2495.0, -1686.0, 13.5, 180.0, 0)
               outputChatBox("WELCOME_FROM_REAL_MTASA_SERVER:" .. getPlayerName(source), source, 0, 255, 180)
+              triggerClientEvent(source, "onNexusServerReady", source, "GroveStreetRP", 411)
           end)
           addCommandHandler("pingmta", function(player)
               outputChatBox("PONG_FROM_REAL_MTASA_LUA:" .. getPlayerName(player), player, 100, 255, 100)
+          end)
+          addCommandHandler("checkpos", function(player)
+              local x, y, z = getElementPosition(player)
+              outputChatBox(string.format("POS_SYNC_OK:%.0f,%.0f,%.0f", x, y, z), player, 255, 220, 100)
           end)
           EOF
 
@@ -146,9 +166,18 @@ jobs:
             --host 127.0.0.1 \
             --port 22003 \
             --nick AndroidPortBot \
-            --cmd pingmta \
             --expect-resource nexus_e2e_probe \
+            --expect-entity-model 411 \
+            --expect-event onNexusServerReady \
+            --send-puresync 2498,-1680,14 \
+            --send-event onNexusRadialAction \
+            --send-event-arg veh_lock \
+            --send-event-arg 411 \
+            --cmd pingmta \
+            --cmd checkpos \
             --expect-chat "PONG_FROM_REAL_MTASA_LUA:AndroidPortBot" \
+            --expect-chat "POS_SYNC_OK:2498,-1680,14" \
+            --expect-chat "RADIAL_LUA_OK:veh_lock:411:411" \
             --timeout-ms 15000 || CLI_RC=$?
 
           kill -TERM "${SRV_PID}" 2>/dev/null || true

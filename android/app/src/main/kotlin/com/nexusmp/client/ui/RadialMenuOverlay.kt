@@ -18,8 +18,29 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.sin
+
+/**
+ * Pure Kotlin radial sector hit-testing helper (0 deg = 12 o'clock, clockwise).
+ * Returns -1 when inside the center deadzone or when sliceCount == 0.
+ */
+fun computeRadialHighlightIndex(
+    dxNorm: Float,
+    dyNorm: Float,
+    deadzoneRatio: Float,
+    sliceCount: Int
+): Int {
+    if (sliceCount <= 0) return -1
+    val dist = hypot(dxNorm.toDouble(), dyNorm.toDouble()).toFloat()
+    if (dist < deadzoneRatio) return -1
+    var deg = Math.toDegrees(atan2(dxNorm.toDouble(), -dyNorm.toDouble())).toFloat()
+    if (deg < 0f) deg += 360f
+    val sectorSize = 360f / sliceCount.toFloat()
+    return ((deg / sectorSize).toInt()).coerceIn(0, sliceCount - 1)
+}
 
 data class RadialSliceUiModel(
     val id: String,

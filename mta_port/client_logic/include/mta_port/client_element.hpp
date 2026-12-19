@@ -91,6 +91,16 @@ public:
     float GetArmor() const noexcept { return m_armor; }
     void SetArmor(float armor) noexcept { m_armor = armor; }
 
+    unsigned char GetSyncTimeContext() const noexcept { return m_syncTimeContext; }
+    void SetSyncTimeContext(unsigned char ctx) noexcept { m_syncTimeContext = ctx; }
+
+    void SetPrimaryColor(unsigned char r, unsigned char g, unsigned char b) noexcept {
+        m_colorR = r; m_colorG = g; m_colorB = b;
+    }
+    unsigned char GetColorR() const noexcept { return m_colorR; }
+    unsigned char GetColorG() const noexcept { return m_colorG; }
+    unsigned char GetColorB() const noexcept { return m_colorB; }
+
     void SetElementData(const std::string& key, const std::string& value);
     bool GetElementData(const std::string& key, std::string& outValue) const;
     bool RemoveElementData(const std::string& key);
@@ -115,6 +125,10 @@ private:
     unsigned short m_model{0};
     float m_health{100.0f};
     float m_armor{0.0f};
+    unsigned char m_syncTimeContext{1};
+    unsigned char m_colorR{255};
+    unsigned char m_colorG{255};
+    unsigned char m_colorB{255};
     std::unordered_map<std::string, std::string> m_data;
 };
 

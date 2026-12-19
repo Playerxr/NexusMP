@@ -201,6 +201,38 @@ Mat4 buildInstanceModelMatrix(const mta_port::rw::RwMapInstance& inst) {
     return m;
 }
 
+// Matrice modèle 4x4 en rotation Euler ZXY (RZ(z) * RX(x) * RY(y)), conforme à MTA/GTA:SA
+Mat4 buildEulerModelMatrix(float x, float y, float z, float rxDeg, float ryDeg, float rzDeg) {
+    const float rx = rxDeg * kDegToRad;
+    const float ry = ryDeg * kDegToRad;
+    const float rz = rzDeg * kDegToRad;
+    const float cx = std::cos(rx), sx = std::sin(rx);
+    const float cy = std::cos(ry), sy = std::sin(ry);
+    const float cz = std::cos(rz), sz = std::sin(rz);
+
+    Mat4 m{};
+    m[0]  = cy * cz - sx * sy * sz;
+    m[1]  = cy * sz + sx * sy * cz;
+    m[2]  = -cx * sy;
+    m[3]  = 0.0f;
+
+    m[4]  = -cx * sz;
+    m[5]  = cx * cz;
+    m[6]  = sx;
+    m[7]  = 0.0f;
+
+    m[8]  = sx * cy * sz + sy * cz;
+    m[9]  = sy * sz - sx * cy * cz;
+    m[10] = cx * cy;
+    m[11] = 0.0f;
+
+    m[12] = x;
+    m[13] = y;
+    m[14] = z;
+    m[15] = 1.0f;
+    return m;
+}
+
 double nowSeconds() {
     using clock = std::chrono::steady_clock;
     return std::chrono::duration<double>(clock::now().time_since_epoch()).count();
@@ -364,6 +396,21 @@ void RwGlesWorldRenderer::getCameraPosition(float& outX, float& outY, float& out
     outX = m_camX;
     outY = m_camY;
     outZ = m_camZ;
+}
+
+void RwGlesWorldRenderer::getCameraState(
+    float& outX, float& outY, float& outZ, float& outYawDeg, float& outPitchDeg) const {
+    std::lock_guard<std::mutex> lock(m_stateMutex);
+    outX = m_camX;
+    outY = m_camY;
+    outZ = m_camZ;
+    outYawDeg = m_yawDeg;
+    outPitchDeg = m_pitchDeg;
+}
+
+void RwGlesWorldRenderer::setDynamicEntities(std::vector<DynamicRenderEntity> entities) {
+    std::lock_guard<std::mutex> lock(m_stateMutex);
+    m_dynamicEntities = std::move(entities);
 }
 
 void RwGlesWorldRenderer::refreshVisibleInstancesIfNeeded() {
@@ -565,9 +612,11 @@ void RwGlesWorldRenderer::onDrawFrame() {
     refreshVisibleInstancesIfNeeded();
 
     std::vector<mta_port::rw::RwMapInstance> instances;
+    std::vector<DynamicRenderEntity> dynEntities;
     {
         std::lock_guard<std::mutex> lock(m_stateMutex);
         instances = m_visibleInstances;
+        dynEntities = m_dynamicEntities;
     }
 
     const float yawRad = yaw * kDegToRad;
@@ -630,6 +679,78 @@ void RwGlesWorldRenderer::onDrawFrame() {
         }
     }
 
+    // Passe 2 : entités multijoueurs MTA temps réel (véhicules, joueurs distants, peds, objets)
+    int dynMeshBudget = 4;
+    int dynTexBudget = 6;
+    uint32_t dynRendered = 0;
+
+    for (const auto& ent : dynEntities) {
+        const float dx = ent.x - cx;
+        const float dy = ent.y - cy;
+        const float dz = ent.z - cz;
+        if (dx * dx + dy * dy + dz * dz > 220.0f * 220.0f) {
+            continue;
+        }
+
+        std::string modelNameLower;
+        std::string txdHint;
+        if (const auto* def = m_streamer.world().findModelDef(ent.modelId)) {
+            modelNameLower = def->modelNameLower;
+            txdHint = def->txdNameLower;
+        }
+        // Skin 0 (CJ) référence "null" dans peds.ide (pièces player.img) : fallback vers un vrai ped .dff
+        if ((ent.entityType == 1u || ent.entityType == 14u) &&
+            (modelNameLower.empty() || modelNameLower == "null")) {
+            modelNameLower = "fam1";
+            txdHint = "fam1";
+        }
+        if (modelNameLower.empty() || modelNameLower == "null") {
+            continue;
+        }
+
+        GpuMesh* gm = getOrUploadGpuMesh(modelNameLower, dynMeshBudget);
+        if (!gm && (ent.entityType == 1u || ent.entityType == 14u) && modelNameLower != "male01") {
+            gm = getOrUploadGpuMesh("male01", dynMeshBudget);
+            txdHint = "male01";
+        }
+        if (!gm) continue;
+
+        const Mat4 model = buildEulerModelMatrix(
+            ent.x, ent.y, ent.z, ent.rotDegX, ent.rotDegY, ent.rotDegZ);
+        const Mat4 mvp = mulMat4(vp, model);
+        glUniformMatrix4fv(m_uModelLoc, 1, GL_FALSE, model.data());
+        glUniformMatrix4fv(m_uMvpLoc, 1, GL_FALSE, mvp.data());
+
+        glBindBuffer(GL_ARRAY_BUFFER, gm->vbo);
+        const GLsizei stride = static_cast<GLsizei>(sizeof(mta_port::rw::RwVertex));
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride,
+                              reinterpret_cast<const void*>(offsetof(mta_port::rw::RwVertex, px)));
+        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride,
+                              reinterpret_cast<const void*>(offsetof(mta_port::rw::RwVertex, nx)));
+        glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, stride,
+                              reinterpret_cast<const void*>(offsetof(mta_port::rw::RwVertex, u)));
+        glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride,
+                              reinterpret_cast<const void*>(offsetof(mta_port::rw::RwVertex, r)));
+
+        for (const auto& sm : gm->subMeshes) {
+            GLuint texId = getOrUploadGpuTexture(sm.textureNameLower, txdHint, dynTexBudget);
+            glBindTexture(GL_TEXTURE_2D, texId);
+            float diff[4] = {sm.diffuse[0], sm.diffuse[1], sm.diffuse[2], sm.diffuse[3]};
+            // Couleur primaire véhicule GTA:SA (marqueur RenderWare RGB 60,255,0 -> couleur MTA synchronisée)
+            if (ent.entityType == 2u && diff[0] < 0.30f && diff[1] > 0.90f && diff[2] < 0.15f) {
+                diff[0] = ent.tintR;
+                diff[1] = ent.tintG;
+                diff[2] = ent.tintB;
+            }
+            glUniform4fv(m_uDiffuseLoc, 1, diff);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, sm.ibo);
+            glDrawElements(GL_TRIANGLES, sm.indexCount, GL_UNSIGNED_INT, nullptr);
+            ++drawCalls;
+            trisRendered += static_cast<uint32_t>(sm.indexCount / 3);
+        }
+        ++dynRendered;
+    }
+
     glDisableVertexAttribArray(0);
     glDisableVertexAttribArray(1);
     glDisableVertexAttribArray(2);
@@ -641,6 +762,7 @@ void RwGlesWorldRenderer::onDrawFrame() {
     m_lastDrawCalls = drawCalls;
     m_lastTrianglesRendered = trisRendered;
     m_lastInstancesVisible = static_cast<uint32_t>(instances.size());
+    m_lastDynamicRendered = dynRendered;
 }
 
 std::string RwGlesWorldRenderer::buildRendererSnapshotJson() const {
@@ -654,6 +776,7 @@ std::string RwGlesWorldRenderer::buildRendererSnapshotJson() const {
        << "\"yaw\":" << m_yawDeg << ","
        << "\"pitch\":" << m_pitchDeg << ","
        << "\"instances_visible\":" << m_lastInstancesVisible << ","
+       << "\"dynamic_entities_rendered\":" << m_lastDynamicRendered << ","
        << "\"draw_calls\":" << m_lastDrawCalls << ","
        << "\"triangles_rendered\":" << m_lastTrianglesRendered << ","
        << "\"gpu_meshes\":" << m_gpuMeshes.size() << ","
