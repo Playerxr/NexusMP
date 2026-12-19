@@ -2,6 +2,7 @@
 build/
 build-*/
 dist/
+downloads/
 .gradle/
 android/.gradle/
 android/app/build/
