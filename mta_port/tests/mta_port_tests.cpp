@@ -11,6 +11,7 @@
 #include "mta_port/mta_client_session.hpp"
 #include "mta_port/open_bitstream.hpp"
 #include "mta_port/open_client_net.hpp"
+#include "mta_port/ifp_loader.hpp"
 #include "mta_port/rw_world_streamer.hpp"
 
 #include <CElementArray.h>
@@ -799,6 +800,72 @@ void testRenderWareParsersAndStreamer() {
     check(texAffGreen != nullptr && texAffGreen->width == 8u && texAffGreen->height == 8u &&
               texAffGreen->rgba[0] == 0u && texAffGreen->rgba[1] == 255u && texAffGreen->rgba[2] == 0u,
           "MobileTexDb resolved 'affiliate=' alias + War Drum block-RLE + DXT1 to exact RGBA8888 green");
+
+    // 5. Raycast de collision sol exact sur la géométrie RenderWare chargée (quad horizontal à Z=13.5)
+    std::vector<mta_port::rw::RwMapInstance> nearCopies;
+    for (const auto* inst : near) {
+        if (inst) nearCopies.push_back(*inst);
+    }
+    float groundZ = 0.0f;
+    const bool hitGround = streamer.queryGroundHeight(nearCopies, 2496.0f, -1685.0f, 14.0f, groundZ);
+    check(hitGround && std::fabs(groundZ - 13.5f) < 0.05f,
+          "RwWorldStreamer::queryGroundHeight hits RenderWare quad surface at exact Z=13.5");
+
+    // 6. Filtrage TOBJ jour/nuit (timeOn=22, timeOff=5 masqué à midi, actif à 23h)
+    mta_port::rw::IdeIplWorld tobjWorld;
+    tobjWorld.parseIdeText("tobj\n9094, day_lights, txd, 225, 132, 5, 22\n9095, night_lights, txd, 400, 132, 22, 5\nend\n");
+    tobjWorld.parseTextIplString("inst\n9094, day_lights, 0, 0, 0, 10, 0, 0, 0, 1, -1\n9095, night_lights, 0, 0, 0, 10, 0, 0, 0, 1, -1\nend\n");
+    const auto dayHits = tobjWorld.queryInstancesNear(0, 0, 10, 50.0f, 16u, 0, true, 12);
+    const auto nightHits = tobjWorld.queryInstancesNear(0, 0, 10, 50.0f, 16u, 0, true, 23);
+    check(dayHits.size() == 1u && dayHits[0]->modelNameLower == "day_lights" &&
+              nightHits.size() == 1u && nightHits[0]->modelNameLower == "night_lights",
+          "IdeIplWorld TOBJ hour filter cleanly separates day vs night instances");
+
+    // 7. Parseur ANP3 anim/ped.ifp + skinning squelettique RpHAnim/RpSkin
+    {
+        std::vector<uint8_t> ifp;
+        // Header ANP3 (32B) + numAnims=1 (4B)
+        ifp.insert(ifp.end(), {'A', 'N', 'P', '3'});
+        appendU32(ifp, 128u);
+        for (int i = 0; i < 24; ++i) ifp.push_back(0u);
+        appendU32(ifp, 1u);
+        // Animation header (36B): "WALK_player", numObjs=1, frameSize=32, unk=1
+        const std::string aname = "WALK_player";
+        for (int i = 0; i < 24; ++i) ifp.push_back(i < static_cast<int>(aname.size()) ? static_cast<uint8_t>(aname[i]) : 0u);
+        appendU32(ifp, 1u); appendU32(ifp, 32u); appendU32(ifp, 1u);
+        // Object header (36B): "Root", frameType=4 (rot+trans), numFrames=2, boneId=0
+        for (int i = 0; i < 24; ++i) ifp.push_back(0u);
+        appendU32(ifp, 4u); appendU32(ifp, 2u); appendU32(ifp, 0u);
+        // Frame 0: identity quat (0,0,0,4096), t=0, pos=(0,0,0)
+        appendU16(ifp, 0u); appendU16(ifp, 0u); appendU16(ifp, 0u); appendU16(ifp, 4096u);
+        appendU16(ifp, 0u); appendU16(ifp, 0u); appendU16(ifp, 0u); appendU16(ifp, 0u);
+        // Frame 1: identity quat (0,0,0,4096), t=60 (1.0s), pos=(0, 1024=+1.0m fwd, 512=+0.5m Z)
+        appendU16(ifp, 0u); appendU16(ifp, 0u); appendU16(ifp, 0u); appendU16(ifp, 4096u);
+        appendU16(ifp, 60u); appendU16(ifp, 0u); appendU16(ifp, 1024u); appendU16(ifp, 512u);
+
+        mta_port::rw::IfpArchive arc;
+        check(arc.parseBytes(ifp.data(), ifp.size()) && arc.animationCount() == 1u,
+              "IfpArchive parsed synthetic ANP3 WALK_player clip");
+        const auto* clip = arc.findAnimation("walk_player");
+        check(clip != nullptr && std::fabs(clip->durationSec - 1.0f) < 1e-3f,
+              "IfpArchive indexed clip duration (1.0s) case-insensitively");
+
+        mta_port::rw::RwMesh pedMesh{};
+        pedMesh.vertices.push_back(mta_port::rw::RwVertex{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 255, 255, 255, 255});
+        mta_port::rw::RwSkeletonFrame rootFr{};
+        rootFr.parent = -1; rootFr.boneId = 0;
+        pedMesh.skin.frames.push_back(rootFr);
+        pedMesh.skin.boneIdxToFrame.push_back(0);
+        pedMesh.skin.invBindMatrices.push_back(rootFr.restLocal);
+        pedMesh.skin.vertexBoneIndices.push_back({0, 0, 0, 0});
+        pedMesh.skin.vertexBoneWeights.push_back({1.0f, 0.0f, 0.0f, 0.0f});
+
+        std::vector<mta_port::rw::RwVertex> skinned;
+        const bool okSkin = mta_port::rw::evaluateSkinnedMesh(pedMesh, clip, 0.5f, true, skinned);
+        check(okSkin && skinned.size() == 1u &&
+                  std::fabs(skinned[0].py) < 1e-3f && std::fabs(skinned[0].pz - 0.25f) < 1e-3f,
+              "evaluateSkinnedMesh interpolated root Z bob (+0.25m) while stripping horizontal root motion");
+    }
 
     streamer.unmount();
     fs::remove_all(tmpRoot, ec);

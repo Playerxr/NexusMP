@@ -40,5 +40,9 @@ object MtaNativeBridge {
     external fun nativeRwSetMoveInput(strafeX: Float, forwardY: Float, verticalZ: Float)
     external fun nativeRwAddLookDelta(deltaYawDeg: Float, deltaPitchDeg: Float)
     external fun nativeRwTeleport(x: Float, y: Float, z: Float, yawDeg: Float)
+    external fun nativeRwSetControlMode(thirdPerson: Boolean)
+    external fun nativeRwSetSprint(sprinting: Boolean)
+    external fun nativeRwTriggerJump()
+    external fun nativeRwSetPlayerSkin(skinName: String)
     external fun nativeRwGetStatsJson(): String
 }

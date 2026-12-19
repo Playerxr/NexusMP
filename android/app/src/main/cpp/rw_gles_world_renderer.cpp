@@ -336,6 +336,11 @@ void RwGlesWorldRenderer::releaseGlResources() {
         glDeleteTextures(1, &m_whiteTex);
         m_whiteTex = 0;
     }
+    if (m_playerSkinnedVbo) {
+        glDeleteBuffers(1, &m_playerSkinnedVbo);
+        m_playerSkinnedVbo = 0;
+        m_playerSkinnedVboCap = 0;
+    }
     if (m_program) {
         glDeleteProgram(m_program);
         m_program = 0;
@@ -348,6 +353,8 @@ void RwGlesWorldRenderer::onSurfaceCreated() {
     m_gpuMeshes.clear();
     m_gpuTextures.clear();
     m_whiteTex = 0;
+    m_playerSkinnedVbo = 0;
+    m_playerSkinnedVboCap = 0;
     m_program = 0;
 
     glEnable(GL_DEPTH_TEST);
@@ -385,19 +392,66 @@ void RwGlesWorldRenderer::addLookDelta(float deltaYawDeg, float deltaPitchDeg) {
 
 void RwGlesWorldRenderer::teleportTo(float x, float y, float z, float yawDeg) {
     std::lock_guard<std::mutex> lock(m_stateMutex);
+    m_playerX = x;
+    m_playerY = y;
+    m_playerZ = z;
+    m_playerVelZ = 0.0f;
+    m_playerHeadingDeg = yawDeg;
+    m_isGrounded = false;
+    m_needsGroundSnap = true;
     m_camX = x;
     m_camY = y;
-    m_camZ = z;
+    m_camZ = z + 2.5f;
     m_yawDeg = yawDeg;
-    m_pitchDeg = -8.0f;
+    m_pitchDeg = m_thirdPersonMode ? -14.0f : -8.0f;
     m_forceRequery = true;
+}
+
+void RwGlesWorldRenderer::setControlMode(bool thirdPerson) {
+    std::lock_guard<std::mutex> lock(m_stateMutex);
+    if (m_thirdPersonMode == thirdPerson) return;
+    m_thirdPersonMode = thirdPerson;
+    if (thirdPerson) {
+        // Repose le personnage juste sous la caméra libre actuelle
+        m_playerX = m_camX;
+        m_playerY = m_camY;
+        m_playerZ = m_camZ;
+        m_playerVelZ = 0.0f;
+        m_playerHeadingDeg = m_yawDeg;
+        m_needsGroundSnap = true;
+        m_pitchDeg = std::clamp(m_pitchDeg, -55.0f, 22.0f);
+    }
+    m_forceRequery = true;
+}
+
+void RwGlesWorldRenderer::setSprinting(bool sprinting) {
+    std::lock_guard<std::mutex> lock(m_stateMutex);
+    m_isSprinting = sprinting;
+}
+
+void RwGlesWorldRenderer::triggerJump() {
+    std::lock_guard<std::mutex> lock(m_stateMutex);
+    m_jumpRequested = true;
+}
+
+void RwGlesWorldRenderer::setPlayerSkin(const std::string& skinNameLower) {
+    std::lock_guard<std::mutex> lock(m_stateMutex);
+    if (!skinNameLower.empty()) {
+        m_playerSkinLower = skinNameLower;
+    }
 }
 
 void RwGlesWorldRenderer::getCameraPosition(float& outX, float& outY, float& outZ) const {
     std::lock_guard<std::mutex> lock(m_stateMutex);
-    outX = m_camX;
-    outY = m_camY;
-    outZ = m_camZ;
+    if (m_thirdPersonMode) {
+        outX = m_playerX;
+        outY = m_playerY;
+        outZ = m_playerZ + 1.0f;
+    } else {
+        outX = m_camX;
+        outY = m_camY;
+        outZ = m_camZ;
+    }
 }
 
 void RwGlesWorldRenderer::getCameraState(
@@ -410,6 +464,24 @@ void RwGlesWorldRenderer::getCameraState(
     outPitchDeg = m_pitchDeg;
 }
 
+void RwGlesWorldRenderer::getPlayerWorldState(
+    float& outX, float& outY, float& outZ, float& outHeadingDeg, float& outPitchDeg) const {
+    std::lock_guard<std::mutex> lock(m_stateMutex);
+    if (m_thirdPersonMode) {
+        outX = m_playerX;
+        outY = m_playerY;
+        outZ = m_playerZ + 0.96f;
+        outHeadingDeg = m_playerHeadingDeg;
+        outPitchDeg = m_pitchDeg;
+    } else {
+        outX = m_camX;
+        outY = m_camY;
+        outZ = m_camZ;
+        outHeadingDeg = m_yawDeg;
+        outPitchDeg = m_pitchDeg;
+    }
+}
+
 void RwGlesWorldRenderer::setDynamicEntities(std::vector<DynamicRenderEntity> entities) {
     std::lock_guard<std::mutex> lock(m_stateMutex);
     m_dynamicEntities = std::move(entities);
@@ -420,7 +492,9 @@ void RwGlesWorldRenderer::refreshVisibleInstancesIfNeeded() {
     bool needQuery = false;
     {
         std::lock_guard<std::mutex> lock(m_stateMutex);
-        cx = m_camX; cy = m_camY; cz = m_camZ;
+        cx = m_thirdPersonMode ? m_playerX : m_camX;
+        cy = m_thirdPersonMode ? m_playerY : m_camY;
+        cz = m_thirdPersonMode ? m_playerZ : m_camZ;
         const float dx = cx - m_lastQueryX;
         const float dy = cy - m_lastQueryY;
         const float dz = cz - m_lastQueryZ;
@@ -474,12 +548,25 @@ RwGlesWorldRenderer::GpuMesh* RwGlesWorldRenderer::getOrUploadGpuMesh(
         return nullptr;
     }
 
+    // Si maillage skinné (personnage), pré-évalue la pose debout IDLE_stance pour le VBO statique
+    // (permet aux joueurs distants MTA de se tenir debout naturellement)
+    std::vector<mta_port::rw::RwVertex> skinnedStatic;
+    const mta_port::rw::RwVertex* vboSrc = cpuMesh->vertices.data();
+    std::size_t vboCount = cpuMesh->vertices.size();
+    if (cpuMesh->isSkinned()) {
+        const auto* idleClip = m_streamer.pedAnimations().findAnimation("idle_stance");
+        if (mta_port::rw::evaluateSkinnedMesh(*cpuMesh, idleClip, 0.0f, true, skinnedStatic) &&
+            skinnedStatic.size() == cpuMesh->vertices.size()) {
+            vboSrc = skinnedStatic.data();
+        }
+    }
+
     glGenBuffers(1, &gm.vbo);
     glBindBuffer(GL_ARRAY_BUFFER, gm.vbo);
     glBufferData(
         GL_ARRAY_BUFFER,
-        static_cast<GLsizeiptr>(cpuMesh->vertices.size() * sizeof(mta_port::rw::RwVertex)),
-        cpuMesh->vertices.data(),
+        static_cast<GLsizeiptr>(vboCount * sizeof(mta_port::rw::RwVertex)),
+        vboSrc,
         GL_STATIC_DRAW);
 
     for (const auto& sm : cpuMesh->subMeshes) {
@@ -564,26 +651,27 @@ void RwGlesWorldRenderer::onDrawFrame() {
     m_lastFrameTimeSec = tNow;
 
     bool doReset = false;
-    float cx = 0.0f, cy = 0.0f, cz = 0.0f, yaw = 0.0f, pitch = 0.0f;
+    bool thirdPerson = true;
+    float moveStrafe = 0.0f, moveFwd = 0.0f, moveVert = 0.0f;
+    float yaw = 0.0f, pitch = 0.0f;
+    bool sprinting = false;
+    bool jumpReq = false;
+    std::string playerSkin = "fam1";
     {
         std::lock_guard<std::mutex> lock(m_stateMutex);
         doReset = m_pendingGlReset;
         m_pendingGlReset = false;
-
-        const float yawRad = m_yawDeg * kDegToRad;
-        const float pitchRad = m_pitchDeg * kDegToRad;
-        const float fwdX = std::cos(yawRad) * std::cos(pitchRad);
-        const float fwdY = std::sin(yawRad) * std::cos(pitchRad);
-        const float rightX = std::sin(yawRad);
-        const float rightY = -std::cos(yawRad);
-
-        const float moveSpeed = 24.0f;
-        m_camX += (fwdX * m_moveForward + rightX * m_moveStrafe) * moveSpeed * dt;
-        m_camY += (fwdY * m_moveForward + rightY * m_moveStrafe) * moveSpeed * dt;
-        m_camZ += m_moveVertical * 14.0f * dt;
-
-        cx = m_camX; cy = m_camY; cz = m_camZ;
-        yaw = m_yawDeg; pitch = m_pitchDeg;
+        thirdPerson = m_thirdPersonMode;
+        moveStrafe = m_moveStrafe;
+        moveFwd = m_moveForward;
+        moveVert = m_moveVertical;
+        yaw = m_yawDeg;
+        pitch = thirdPerson ? std::clamp(m_pitchDeg, -55.0f, 24.0f) : m_pitchDeg;
+        m_pitchDeg = pitch;
+        sprinting = m_isSprinting;
+        jumpReq = m_jumpRequested;
+        m_jumpRequested = false;
+        playerSkin = m_playerSkinLower;
     }
 
     if (doReset) {
@@ -628,9 +716,156 @@ void RwGlesWorldRenderer::onDrawFrame() {
     const float dirY = std::sin(yawRad) * std::cos(pitchRad);
     const float dirZ = std::sin(pitchRad);
 
+    float cx = 0.0f, cy = 0.0f, cz = 0.0f;
+    float lookTargetX = 0.0f, lookTargetY = 0.0f, lookTargetZ = 0.0f;
+    float px = 0.0f, py = 0.0f, pz = 0.0f, pHeading = 180.0f;
+    float animTime = 0.0f;
+    std::string activeAnim = "idle_stance";
+
+    if (thirdPerson) {
+        {
+            std::lock_guard<std::mutex> lock(m_stateMutex);
+            px = m_playerX;
+            py = m_playerY;
+            pz = m_playerZ;
+            pHeading = m_playerHeadingDeg;
+        }
+
+        // Déplacement horizontal relatif à la caméra (identique à GTA San Andreas)
+        const float camFwdX = std::cos(yawRad);
+        const float camFwdY = std::sin(yawRad);
+        const float camRightX = std::sin(yawRad);
+        const float camRightY = -std::cos(yawRad);
+
+        float wishX = camFwdX * moveFwd + camRightX * moveStrafe;
+        float wishY = camFwdY * moveFwd + camRightY * moveStrafe;
+        const float wishMag = std::sqrt(wishX * wishX + wishY * wishY);
+        const bool isMoving = (wishMag > 0.08f);
+
+        if (isMoving) {
+            wishX /= wishMag;
+            wishY /= wishMag;
+            const float targetHeading = std::atan2(wishY, wishX) * (180.0f / kPi);
+            float deltaAng = targetHeading - pHeading;
+            while (deltaAng > 180.0f) deltaAng -= 360.0f;
+            while (deltaAng < -180.0f) deltaAng += 360.0f;
+            pHeading += deltaAng * std::min(1.0f, 11.0f * dt);
+
+            const float clampedMag = std::min(1.0f, wishMag);
+            const float speed = sprinting ? 7.6f : ((clampedMag > 0.72f) ? 5.1f : 2.35f);
+            const float stepX = wishX * speed * dt;
+            const float stepY = wishY * speed * dt;
+
+            if (!m_streamer.isHorizontalMoveBlocked(instances, px, py, pz, px + stepX, py, 0.36f)) {
+                px += stepX;
+            }
+            if (!m_streamer.isHorizontalMoveBlocked(instances, px, py, pz, px, py + stepY, 0.36f)) {
+                py += stepY;
+            }
+        }
+
+        // Gravité, saut et détection exacte du sol RenderWare (routes, trottoirs, escaliers)
+        float velZ = 0.0f;
+        bool grounded = false;
+        bool needSnap = false;
+        {
+            std::lock_guard<std::mutex> lock(m_stateMutex);
+            velZ = m_playerVelZ;
+            grounded = m_isGrounded;
+            needSnap = m_needsGroundSnap;
+        }
+
+        if (jumpReq && grounded) {
+            velZ = 6.6f;
+            grounded = false;
+            needSnap = false;
+        }
+
+        float groundZ = pz;
+        const bool hasGround = m_streamer.queryGroundHeight(
+            instances, px, py, needSnap ? (pz + 2.5f) : pz, groundZ);
+
+        if (needSnap && hasGround) {
+            pz = groundZ;
+            velZ = 0.0f;
+            grounded = true;
+            needSnap = false;
+        } else if (hasGround) {
+            velZ = std::max(velZ - 18.5f * dt, -24.0f);
+            const float nextZ = pz + velZ * dt;
+            if (velZ <= 0.0f && nextZ <= groundZ + 0.08f && pz >= groundZ - 1.15f) {
+                pz = groundZ;
+                velZ = 0.0f;
+                grounded = true;
+            } else {
+                pz = nextZ;
+                grounded = false;
+            }
+        } else {
+            // Maintient l'altitude tant que la tuile de sol sous le joueur finit de charger
+            velZ = 0.0f;
+            grounded = true;
+        }
+
+        // Sélection du clip anim/ped.ifp
+        if (!grounded) {
+            activeAnim = "jump_glide";
+        } else if (!isMoving) {
+            activeAnim = "idle_stance";
+        } else if (sprinting) {
+            activeAnim = "sprint_civi";
+        } else if (wishMag > 0.72f) {
+            activeAnim = "run_player";
+        } else {
+            activeAnim = "walk_player";
+        }
+
+        // Caméra orbitale 3e personne derrière l'épaule du personnage
+        constexpr float kCamDist = 4.3f;
+        lookTargetX = px;
+        lookTargetY = py;
+        lookTargetZ = pz + 1.48f;
+        cx = lookTargetX - dirX * kCamDist;
+        cy = lookTargetY - dirY * kCamDist;
+        cz = std::max(pz + 0.45f, lookTargetZ - dirZ * kCamDist);
+
+        {
+            std::lock_guard<std::mutex> lock(m_stateMutex);
+            m_playerX = px;
+            m_playerY = py;
+            m_playerZ = pz;
+            m_playerVelZ = velZ;
+            m_playerHeadingDeg = pHeading;
+            m_isGrounded = grounded;
+            m_needsGroundSnap = needSnap;
+            if (m_activeAnimName != activeAnim) {
+                m_activeAnimName = activeAnim;
+                m_animTimeSec = 0.0f;
+            } else {
+                m_animTimeSec += dt;
+            }
+            animTime = m_animTimeSec;
+            m_camX = cx;
+            m_camY = cy;
+            m_camZ = cz;
+        }
+    } else {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        const float rightX = std::sin(yawRad);
+        const float rightY = -std::cos(yawRad);
+        const float moveSpeed = 24.0f;
+        m_camX += (dirX * moveFwd + rightX * moveStrafe) * moveSpeed * dt;
+        m_camY += (dirY * moveFwd + rightY * moveStrafe) * moveSpeed * dt;
+        m_camZ += (dirZ * moveFwd + moveVert * 0.6f) * moveSpeed * dt;
+        cx = m_camX; cy = m_camY; cz = m_camZ;
+        lookTargetX = cx + dirX;
+        lookTargetY = cy + dirY;
+        lookTargetZ = cz + dirZ;
+    }
+
     const float aspect = static_cast<float>(m_viewportW) / static_cast<float>(std::max(1, m_viewportH));
-    const Mat4 proj = perspectiveMat4(68.0f, aspect, 0.35f, 420.0f);
-    const Mat4 view = lookAtZUp(cx, cy, cz, cx + dirX, cy + dirY, cz + dirZ);
+    const Mat4 proj = perspectiveMat4(68.0f, aspect, 0.25f, 420.0f);
+    const Mat4 view = lookAtZUp(cx, cy, cz, lookTargetX, lookTargetY, lookTargetZ);
     const Mat4 vp = mulMat4(proj, view);
 
     glUseProgram(m_program);
@@ -726,6 +961,79 @@ void RwGlesWorldRenderer::onDrawFrame() {
     }
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    // Passe 2A : Personnage jouable 3e personne animé par RpSkin + RpHAnim + anim/ped.ifp
+    if (thirdPerson) {
+        int playerMeshBudget = 4;
+        int playerTexBudget = 8;
+        std::string resolvedSkin = playerSkin;
+        GpuMesh* playerGm = getOrUploadGpuMesh(resolvedSkin, playerMeshBudget);
+        if (!playerGm && resolvedSkin != "fam1") {
+            resolvedSkin = "fam1";
+            playerGm = getOrUploadGpuMesh(resolvedSkin, playerMeshBudget);
+        }
+        if (!playerGm && resolvedSkin != "male01") {
+            resolvedSkin = "male01";
+            playerGm = getOrUploadGpuMesh(resolvedSkin, playerMeshBudget);
+        }
+
+        if (playerGm) {
+            GLuint drawVbo = playerGm->vbo;
+            auto cpuPed = m_streamer.loadModelMesh(resolvedSkin);
+            if (cpuPed && cpuPed->isSkinned()) {
+                const auto* clip = m_streamer.pedAnimations().findAnimation(activeAnim);
+                if (!clip) {
+                    clip = m_streamer.pedAnimations().findAnimation("idle_stance");
+                }
+                if (mta_port::rw::evaluateSkinnedMesh(*cpuPed, clip, animTime, true, m_playerSkinnedVerts) &&
+                    !m_playerSkinnedVerts.empty()) {
+                    const std::size_t needBytes = m_playerSkinnedVerts.size() * sizeof(mta_port::rw::RwVertex);
+                    if (!m_playerSkinnedVbo) {
+                        glGenBuffers(1, &m_playerSkinnedVbo);
+                    }
+                    glBindBuffer(GL_ARRAY_BUFFER, m_playerSkinnedVbo);
+                    if (needBytes > m_playerSkinnedVboCap) {
+                        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(needBytes),
+                                     m_playerSkinnedVerts.data(), GL_DYNAMIC_DRAW);
+                        m_playerSkinnedVboCap = needBytes;
+                    } else {
+                        glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(needBytes),
+                                        m_playerSkinnedVerts.data());
+                    }
+                    drawVbo = m_playerSkinnedVbo;
+                }
+            }
+
+            // Centre pelvis à +0.96m au-dessus du sol (pieds à local Z = -0.96 dans IDLE/WALK)
+            const Mat4 model = buildEulerModelMatrix(px, py, pz + 0.96f, 0.0f, 0.0f, pHeading - 90.0f);
+            const Mat4 mvp = mulMat4(vp, model);
+            glUniformMatrix4fv(m_uModelLoc, 1, GL_FALSE, model.data());
+            glUniformMatrix4fv(m_uMvpLoc, 1, GL_FALSE, mvp.data());
+
+            glBindBuffer(GL_ARRAY_BUFFER, drawVbo);
+            const GLsizei pstride = static_cast<GLsizei>(sizeof(mta_port::rw::RwVertex));
+            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, pstride,
+                                  reinterpret_cast<const void*>(offsetof(mta_port::rw::RwVertex, px)));
+            glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, pstride,
+                                  reinterpret_cast<const void*>(offsetof(mta_port::rw::RwVertex, nx)));
+            glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, pstride,
+                                  reinterpret_cast<const void*>(offsetof(mta_port::rw::RwVertex, u)));
+            glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, pstride,
+                                  reinterpret_cast<const void*>(offsetof(mta_port::rw::RwVertex, r)));
+
+            for (const auto& sm : playerGm->subMeshes) {
+                const GpuTexture gt = getOrUploadGpuTexture(sm.textureNameLower, resolvedSkin, playerTexBudget);
+                glUniform1f(m_uAlphaTestLoc, (gt.hasAlpha || sm.diffuse[3] < 0.98f) ? 0.25f : 0.0f);
+                glBindTexture(GL_TEXTURE_2D, gt.id);
+                glUniform4fv(m_uDiffuseLoc, 1, sm.diffuse);
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, sm.ibo);
+                glDrawElements(GL_TRIANGLES, sm.indexCount, GL_UNSIGNED_INT, nullptr);
+                ++drawCalls;
+                trisRendered += static_cast<uint32_t>(sm.indexCount / 3);
+            }
+        }
+    }
+
+    // Passe 2B : entités multijoueurs MTA temps réel (véhicules, joueurs distants, peds, objets)
     int dynMeshBudget = 6;
     int dynTexBudget = 8;
     uint32_t dynRendered = 0;
@@ -820,6 +1128,13 @@ std::string RwGlesWorldRenderer::buildRendererSnapshotJson() const {
        << "\"cam_x\":" << m_camX << ","
        << "\"cam_y\":" << m_camY << ","
        << "\"cam_z\":" << m_camZ << ","
+       << "\"player_x\":" << m_playerX << ","
+       << "\"player_y\":" << m_playerY << ","
+       << "\"player_z\":" << m_playerZ << ","
+       << "\"third_person\":" << (m_thirdPersonMode ? "true" : "false") << ","
+       << "\"player_skin\":\"" << m_playerSkinLower << "\","
+       << "\"player_anim\":\"" << m_activeAnimName << "\","
+       << "\"grounded\":" << (m_isGrounded ? "true" : "false") << ","
        << "\"yaw\":" << m_yawDeg << ","
        << "\"pitch\":" << m_pitchDeg << ","
        << "\"instances_visible\":" << m_lastInstancesVisible << ","

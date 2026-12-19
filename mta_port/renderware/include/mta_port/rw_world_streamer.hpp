@@ -10,6 +10,7 @@
 
 #include "mta_port/dff_parser.hpp"
 #include "mta_port/ide_ipl_loader.hpp"
+#include "mta_port/ifp_loader.hpp"
 #include "mta_port/img_archive.hpp"
 #include "mta_port/rw_types.hpp"
 #include "mta_port/texdb_reader.hpp"
@@ -53,6 +54,25 @@ public:
         const std::string& txdHintLower = {});
 
     const IdeIplWorld& world() const noexcept { return m_world; }
+    const IfpArchive& pedAnimations() const noexcept { return m_pedIfp; }
+
+    // Raycast vertical exact sur la géométrie RenderWare chargée (routes, trottoirs, escaliers, ponts)
+    bool queryGroundHeight(
+        const std::vector<RwMapInstance>& nearbyInstances,
+        float x,
+        float y,
+        float refZ,
+        float& outGroundZ);
+
+    // Raycast horizontal anti-traversée de murs/façades
+    bool isHorizontalMoveBlocked(
+        const std::vector<RwMapInstance>& nearbyInstances,
+        float fromX,
+        float fromY,
+        float footZ,
+        float toX,
+        float toY,
+        float radius = 0.38f);
 
 private:
     bool readFromAnyImg(const std::string& entryNameLower, std::vector<uint8_t>& outBytes) const;
@@ -60,6 +80,7 @@ private:
     mutable std::mutex m_mutex;
     RwWorldStats m_stats{};
     IdeIplWorld m_world;
+    IfpArchive m_pedIfp;
     std::vector<std::unique_ptr<ImgArchive>> m_imgArchives;
     std::vector<std::unique_ptr<MobileTexDb>> m_texDbs;
 

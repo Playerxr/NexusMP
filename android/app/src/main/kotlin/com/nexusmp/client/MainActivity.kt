@@ -78,12 +78,19 @@ class MainActivity : ComponentActivity() {
             "{\"error\":\"${err.message?.replace("\"", "'") ?: "JNI error"}\"}"
         }
 
+        val autoOpen3d = intent?.getBooleanExtra("auto_open_3d", false) ?: false
+        val autoSkin = intent?.getStringExtra("auto_skin") ?: "fam1"
+        val autoWalk = intent?.getFloatExtra("auto_walk", 0f) ?: 0f
+
         setContent {
             MaterialTheme(colorScheme = androidx.compose.material3.darkColorScheme()) {
                 MtaAndroidPortRoot(
                     sandboxDataDir = sandboxDataDir,
                     userGtaDataDir = userGtaDataDir,
-                    initialMtaDiagJson = mtaDiagnosticsJson
+                    initialMtaDiagJson = mtaDiagnosticsJson,
+                    autoOpen3d = autoOpen3d,
+                    autoSkin = autoSkin,
+                    autoWalk = autoWalk
                 )
             }
         }
@@ -107,10 +114,24 @@ private enum class AppScreenMode {
 fun MtaAndroidPortRoot(
     sandboxDataDir: File,
     userGtaDataDir: File,
-    initialMtaDiagJson: String
+    initialMtaDiagJson: String,
+    autoOpen3d: Boolean = false,
+    autoSkin: String = "fam1",
+    autoWalk: Float = 0f
 ) {
     var screenMode by remember { mutableStateOf(AppScreenMode.DIAGNOSTICS) }
     var mtaDiagJson by remember { mutableStateOf(initialMtaDiagJson) }
+
+    LaunchedEffect(autoOpen3d) {
+        if (autoOpen3d) {
+            val mounted = withContext(Dispatchers.IO) {
+                MtaNativeBridge.nativeRwMountUserData(userGtaDataDir.absolutePath)
+            }
+            if (mounted) {
+                screenMode = AppScreenMode.RENDERWARE_WORLD
+            }
+        }
+    }
 
     when (screenMode) {
         AppScreenMode.DIAGNOSTICS -> {
@@ -129,6 +150,8 @@ fun MtaAndroidPortRoot(
         AppScreenMode.RENDERWARE_WORLD -> {
             RenderWareWorldScreen(
                 dataRootPath = userGtaDataDir.absolutePath,
+                initialSkin = autoSkin,
+                initialAutoWalk = autoWalk,
                 onBack = { screenMode = AppScreenMode.DIAGNOSTICS }
             )
         }

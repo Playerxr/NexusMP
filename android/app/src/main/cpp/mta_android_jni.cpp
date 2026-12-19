@@ -177,8 +177,8 @@ JNIEXPORT jstring JNICALL
 Java_com_nexusmp_client_bridge_MtaNativeBridge_nativeMtaSyncWorldStep(
     JNIEnv* env,
     jobject /*thiz*/) {
-    float cx = 0.0f, cy = 0.0f, cz = 0.0f, yawDeg = 0.0f, pitchDeg = 0.0f;
-    gRwRenderer.getCameraState(cx, cy, cz, yawDeg, pitchDeg);
+    float px = 0.0f, py = 0.0f, pz = 0.0f, headingDeg = 0.0f, pitchDeg = 0.0f;
+    gRwRenderer.getPlayerWorldState(px, py, pz, headingDeg, pitchDeg);
 
     mta_port::client_logic::PendingSpawnPoint spawn{};
     std::vector<mta_port::android_gl::DynamicRenderEntity> dynList;
@@ -213,13 +213,13 @@ Java_com_nexusmp_client_bridge_MtaNativeBridge_nativeMtaSyncWorldStep(
             const auto now = std::chrono::steady_clock::now();
             if (std::chrono::duration_cast<std::chrono::milliseconds>(now - gLastPureSyncSent).count() >= 100) {
                 gLastPureSyncSent = now;
-                const float yawRad = yawDeg * kDegToRad;
+                const float headingRad = headingDeg * kDegToRad;
                 const float pitchRad = pitchDeg * kDegToRad;
                 gMtaSession.sendPlayerPureSync(
-                    cx, cy, cz - 1.2f,
-                    yawRad,
+                    px, py, pz,
+                    headingRad,
                     0.0f, 0.0f, 0.0f,
-                    yawRad, pitchRad,
+                    headingRad, pitchRad,
                     100.0f, 0.0f);
             }
         }
@@ -332,6 +332,37 @@ Java_com_nexusmp_client_bridge_MtaNativeBridge_nativeRwTeleport(
         static_cast<float>(y),
         static_cast<float>(z),
         static_cast<float>(yawDeg));
+}
+
+JNIEXPORT void JNICALL
+Java_com_nexusmp_client_bridge_MtaNativeBridge_nativeRwSetControlMode(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jboolean thirdPerson) {
+    gRwRenderer.setControlMode(thirdPerson == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_nexusmp_client_bridge_MtaNativeBridge_nativeRwSetSprint(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jboolean sprinting) {
+    gRwRenderer.setSprinting(sprinting == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_nexusmp_client_bridge_MtaNativeBridge_nativeRwTriggerJump(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/) {
+    gRwRenderer.triggerJump();
+}
+
+JNIEXPORT void JNICALL
+Java_com_nexusmp_client_bridge_MtaNativeBridge_nativeRwSetPlayerSkin(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring skinName) {
+    gRwRenderer.setPlayerSkin(jstringToStd(env, skinName));
 }
 
 JNIEXPORT jstring JNICALL

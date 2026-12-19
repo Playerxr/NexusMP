@@ -5,6 +5,8 @@
 #include "mta_port/rw_world_streamer.hpp"
 #include "mta_port/rw_path_util.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <sstream>
 
 namespace mta_port::rw {
@@ -40,6 +42,7 @@ void RwWorldStreamer::unmount() {
     m_texCache.clear();
     m_texDbs.clear();
     m_imgArchives.clear();
+    m_pedIfp.clear();
     m_world.clear();
     m_stats = RwWorldStats{};
 }
@@ -140,6 +143,12 @@ bool RwWorldStreamer::mountUserDataDir(const std::string& userDir) {
         }
     }
 
+    // 5. Charge les animations de personnages GTA:SA (anim/ped.ifp — format ANP3)
+    const fs::path pedIfpPath = resolveCaseInsensitivePath(root, "anim/ped.ifp");
+    if (!pedIfpPath.empty() && m_pedIfp.loadFile(pedIfpPath)) {
+        m_stats.ifpAnimationsLoaded = m_pedIfp.animationCount();
+    }
+
     m_stats.ideFilesLoaded = m_world.ideFilesLoaded();
     m_stats.modelDefsCount = m_world.modelDefCount();
     m_stats.textIplFilesLoaded = m_world.textIplFilesLoaded();
@@ -181,6 +190,7 @@ std::string RwWorldStreamer::buildStatsJson() const {
        << "\"map_instances\":" << s.totalMapInstances << ","
        << "\"texdb_databases\":" << s.texDbDatabasesLoaded << ","
        << "\"texdb_textures\":" << s.texDbTexturesIndexed << ","
+       << "\"ifp_animations\":" << s.ifpAnimationsLoaded << ","
        << "\"cached_meshes\":" << s.cachedMeshes << ","
        << "\"cached_textures\":" << s.cachedTextures << ","
        << "\"last_error\":\"" << escapeJson(s.lastError) << "\""
@@ -299,6 +309,258 @@ std::shared_ptr<const RwRgbaTexture> RwWorldStreamer::loadTextureRgba(
 
     m_texCache[key] = nullptr;
     return nullptr;
+}
+
+namespace {
+
+// Construit la matrice de rotation 3x3 (colonnes r0, r1, r2) depuis le quaternion IPL conjugué
+void buildInstanceRotation3x3(const RwMapInstance& inst, float R[9]) {
+    float qx = -inst.rotX;
+    float qy = -inst.rotY;
+    float qz = -inst.rotZ;
+    float qw = inst.rotW;
+    const float qlen = std::sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+    if (qlen > 1e-5f) {
+        qx /= qlen; qy /= qlen; qz /= qlen; qw /= qlen;
+    } else {
+        qx = qy = qz = 0.0f; qw = 1.0f;
+    }
+    const float xx = qx * qx, yy = qy * qy, zz = qz * qz;
+    const float xy = qx * qy, xz = qx * qz, yz = qy * qz;
+    const float wx = qw * qx, wy = qw * qy, wz = qw * qz;
+    // Column-major 3x3: col0 = (R[0],R[1],R[2]), col1 = (R[3],R[4],R[5]), col2 = (R[6],R[7],R[8])
+    R[0] = 1.0f - 2.0f * (yy + zz);
+    R[1] = 2.0f * (xy + wz);
+    R[2] = 2.0f * (xz - wy);
+    R[3] = 2.0f * (xy - wz);
+    R[4] = 1.0f - 2.0f * (xx + zz);
+    R[5] = 2.0f * (yz + wx);
+    R[6] = 2.0f * (xz + wy);
+    R[7] = 2.0f * (yz - wx);
+    R[8] = 1.0f - 2.0f * (xx + yy);
+}
+
+bool rayTriangleIntersect(
+    float ox, float oy, float oz,
+    float dx, float dy, float dz,
+    const RwVertex& v0,
+    const RwVertex& v1,
+    const RwVertex& v2,
+    float& outT,
+    float& outNx,
+    float& outNy,
+    float& outNz) {
+    const float e1x = v1.px - v0.px, e1y = v1.py - v0.py, e1z = v1.pz - v0.pz;
+    const float e2x = v2.px - v0.px, e2y = v2.py - v0.py, e2z = v2.pz - v0.pz;
+
+    const float px = dy * e2z - dz * e2y;
+    const float py = dz * e2x - dx * e2z;
+    const float pz = dx * e2y - dy * e2x;
+    const float det = e1x * px + e1y * py + e1z * pz;
+    if (std::abs(det) < 1e-6f) {
+        return false;
+    }
+    const float invDet = 1.0f / det;
+
+    const float tx = ox - v0.px, ty = oy - v0.py, tz = oz - v0.pz;
+    const float u = (tx * px + ty * py + tz * pz) * invDet;
+    if (u < -0.001f || u > 1.001f) {
+        return false;
+    }
+
+    const float qx = ty * e1z - tz * e1y;
+    const float qy = tz * e1x - tx * e1z;
+    const float qz = tx * e1y - ty * e1x;
+    const float v = (dx * qx + dy * qy + dz * qz) * invDet;
+    if (v < -0.001f || u + v > 1.001f) {
+        return false;
+    }
+
+    const float t = (e2x * qx + e2y * qy + e2z * qz) * invDet;
+    if (t < 0.0f) {
+        return false;
+    }
+
+    outT = t;
+    const float nx = e1y * e2z - e1z * e2y;
+    const float ny = e1z * e2x - e1x * e2z;
+    const float nz = e1x * e2y - e1y * e2x;
+    const float nlen = std::sqrt(nx * nx + ny * ny + nz * nz);
+    if (nlen > 1e-6f) {
+        outNx = nx / nlen; outNy = ny / nlen; outNz = nz / nlen;
+    } else {
+        outNx = 0.0f; outNy = 0.0f; outNz = 1.0f;
+    }
+    return true;
+}
+
+}  // namespace
+
+bool RwWorldStreamer::queryGroundHeight(
+    const std::vector<RwMapInstance>& nearbyInstances,
+    float x,
+    float y,
+    float refZ,
+    float& outGroundZ) {
+    constexpr float kRayStartOffset = 1.45f;
+    constexpr float kMaxStepUp = 1.15f;
+    constexpr float kMaxRayDepth = 18.0f;
+
+    const float rayOrigZ = refZ + kRayStartOffset;
+    bool found = false;
+    float bestGroundZ = -1e9f;
+
+    for (const auto& inst : nearbyInstances) {
+        const float pdx = inst.posX - x;
+        const float pdy = inst.posY - y;
+        if (pdx * pdx + pdy * pdy > 130.0f * 130.0f) {
+            continue;
+        }
+        auto mesh = loadModelMesh(inst.modelNameLower);
+        if (!mesh || mesh->vertices.empty() || mesh->subMeshes.empty()) {
+            continue;
+        }
+
+        float R[9];
+        buildInstanceRotation3x3(inst, R);
+
+        // Transforme origine (x, y, rayOrigZ) et direction (0, 0, -1) dans l'espace local du maillage
+        const float rx = x - inst.posX;
+        const float ry = y - inst.posY;
+        const float rz = rayOrigZ - inst.posZ;
+        const float lox = R[0] * rx + R[1] * ry + R[2] * rz;
+        const float loy = R[3] * rx + R[4] * ry + R[5] * rz;
+        const float loz = R[6] * rx + R[7] * ry + R[8] * rz;
+        const float ldx = -R[2];
+        const float ldy = -R[5];
+        const float ldz = -R[8];
+
+        // Broadphase sphère englobante (distance du point boundCenter au rayon)
+        const float cx = mesh->boundCenter[0] - lox;
+        const float cy = mesh->boundCenter[1] - loy;
+        const float cz = mesh->boundCenter[2] - loz;
+        const float proj = cx * ldx + cy * ldy + cz * ldz;
+        const float perpX = cx - proj * ldx;
+        const float perpY = cy - proj * ldy;
+        const float perpZ = cz - proj * ldz;
+        const float rad = mesh->boundRadius + 1.0f;
+        if (perpX * perpX + perpY * perpY + perpZ * perpZ > rad * rad) {
+            continue;
+        }
+
+        const auto& verts = mesh->vertices;
+        for (const auto& sm : mesh->subMeshes) {
+            const auto& idx = sm.indices;
+            for (std::size_t i = 0; i + 2u < idx.size(); i += 3u) {
+                float t = 0.0f, lnx = 0.0f, lny = 0.0f, lnz = 1.0f;
+                if (!rayTriangleIntersect(
+                        lox, loy, loz, ldx, ldy, ldz,
+                        verts[idx[i]], verts[idx[i + 1u]], verts[idx[i + 2u]],
+                        t, lnx, lny, lnz)) {
+                    continue;
+                }
+                if (t > kMaxRayDepth) {
+                    continue;
+                }
+                // Normale monde Z : surface praticable (sol, trottoir, escalier, pente douce)
+                const float wnz = R[2] * lnx + R[5] * lny + R[8] * lnz;
+                if (std::abs(wnz) < 0.45f) {
+                    continue;
+                }
+                const float hitZ = rayOrigZ - t;
+                if (hitZ <= refZ + kMaxStepUp && hitZ > bestGroundZ) {
+                    bestGroundZ = hitZ;
+                    found = true;
+                }
+            }
+        }
+    }
+
+    if (found) {
+        outGroundZ = bestGroundZ;
+    }
+    return found;
+}
+
+bool RwWorldStreamer::isHorizontalMoveBlocked(
+    const std::vector<RwMapInstance>& nearbyInstances,
+    float fromX,
+    float fromY,
+    float footZ,
+    float toX,
+    float toY,
+    float radius) {
+    const float mx = toX - fromX;
+    const float my = toY - fromY;
+    const float mlen = std::sqrt(mx * mx + my * my);
+    if (mlen < 1e-4f) {
+        return false;
+    }
+    const float dirX = mx / mlen;
+    const float dirY = my / mlen;
+    const float maxDist = mlen + radius;
+    const float rayZ = footZ + 0.92f;
+
+    for (const auto& inst : nearbyInstances) {
+        const float pdx = inst.posX - fromX;
+        const float pdy = inst.posY - fromY;
+        if (pdx * pdx + pdy * pdy > 90.0f * 90.0f) {
+            continue;
+        }
+        auto mesh = loadModelMesh(inst.modelNameLower);
+        if (!mesh || mesh->vertices.empty() || mesh->subMeshes.empty()) {
+            continue;
+        }
+
+        float R[9];
+        buildInstanceRotation3x3(inst, R);
+
+        const float rx = fromX - inst.posX;
+        const float ry = fromY - inst.posY;
+        const float rz = rayZ - inst.posZ;
+        const float lox = R[0] * rx + R[1] * ry + R[2] * rz;
+        const float loy = R[3] * rx + R[4] * ry + R[5] * rz;
+        const float loz = R[6] * rx + R[7] * ry + R[8] * rz;
+        const float ldx = R[0] * dirX + R[1] * dirY;
+        const float ldy = R[3] * dirX + R[4] * dirY;
+        const float ldz = R[6] * dirX + R[7] * dirY;
+
+        const float cx = mesh->boundCenter[0] - lox;
+        const float cy = mesh->boundCenter[1] - loy;
+        const float cz = mesh->boundCenter[2] - loz;
+        const float proj = cx * ldx + cy * ldy + cz * ldz;
+        if (proj < -(mesh->boundRadius + 1.0f) || proj > maxDist + mesh->boundRadius + 1.0f) {
+            continue;
+        }
+        const float perpX = cx - proj * ldx;
+        const float perpY = cy - proj * ldy;
+        const float perpZ = cz - proj * ldz;
+        const float rad = mesh->boundRadius + 1.0f;
+        if (perpX * perpX + perpY * perpY + perpZ * perpZ > rad * rad) {
+            continue;
+        }
+
+        const auto& verts = mesh->vertices;
+        for (const auto& sm : mesh->subMeshes) {
+            const auto& idx = sm.indices;
+            for (std::size_t i = 0; i + 2u < idx.size(); i += 3u) {
+                float t = 0.0f, lnx = 0.0f, lny = 0.0f, lnz = 1.0f;
+                if (!rayTriangleIntersect(
+                        lox, loy, loz, ldx, ldy, ldz,
+                        verts[idx[i]], verts[idx[i + 1u]], verts[idx[i + 2u]],
+                        t, lnx, lny, lnz)) {
+                    continue;
+                }
+                if (t <= maxDist) {
+                    const float wnz = R[2] * lnx + R[5] * lny + R[8] * lnz;
+                    if (std::abs(wnz) < 0.45f) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
 }
 
 }  // namespace mta_port::rw

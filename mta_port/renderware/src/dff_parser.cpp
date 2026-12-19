@@ -26,6 +26,8 @@ constexpr uint32_t kRwGeometry     = 0x000Fu;
 constexpr uint32_t kRwClump        = 0x0010u;
 constexpr uint32_t kRwAtomic       = 0x0014u;
 constexpr uint32_t kRwGeometryList = 0x001Au;
+constexpr uint32_t kRwSkinPlg      = 0x0116u;
+constexpr uint32_t kRwHAnimPlg     = 0x011Eu;
 constexpr uint32_t kRwBinMeshPlg   = 0x050Eu;
 constexpr uint32_t kRwNativeData   = 0x0510u;
 
@@ -94,6 +96,7 @@ struct RwFrameNode {
     std::array<float, 9> rot{1, 0, 0, 0, 1, 0, 0, 0, 1};
     std::array<float, 3> pos{0, 0, 0};
     int32_t parent{-1};
+    int32_t boneId{-1};
 };
 
 struct Mat4x4 {
@@ -139,6 +142,9 @@ struct ParsedGeometry {
     std::vector<RwVertex> vertices;
     std::vector<ParsedMaterial> materials;
     std::vector<RwSubMesh> subMeshes;
+    std::vector<std::array<uint8_t, 4>> boneIndices;
+    std::vector<std::array<float, 4>> boneWeights;
+    std::vector<std::array<float, 16>> invBindMatrices;
     std::array<float, 3> boundCenter{0.0f, 0.0f, 0.0f};
     float boundRadius{1.0f};
     bool isMobileNative{false};
@@ -286,6 +292,76 @@ void parseBinMesh(
     }
 }
 
+bool parseSkinPlg(
+    const uint8_t* buf,
+    std::size_t start,
+    std::size_t size,
+    uint32_t numVerts,
+    ParsedGeometry& geom) {
+    if (size < 20u) {
+        return false;
+    }
+    // 1. Format Mobile OpenGL ES (vérifié sur fam1.dff, ryder.dff, sweet.dff) :
+    //    Struct(0x0001) { uint32 platformId (2), uint32 numBones, float[16] invBind[numBones] }
+    const uint32_t innerType = readU32LE(buf + start + 0u);
+    const uint32_t innerSize = readU32LE(buf + start + 4u);
+    if (innerType == kRwStruct && 12u + innerSize <= size && innerSize >= 8u) {
+        const uint32_t platformId = readU32LE(buf + start + 12u);
+        const uint32_t numBones = readU32LE(buf + start + 16u);
+        if (platformId == 2u && numBones > 0u && numBones <= 128u &&
+            20u + static_cast<std::size_t>(numBones) * 64u <= size) {
+            geom.invBindMatrices.resize(numBones);
+            for (uint32_t b = 0; b < numBones; ++b) {
+                const uint8_t* mp = buf + start + 20u + static_cast<std::size_t>(b) * 64u;
+                for (int k = 0; k < 16; ++k) {
+                    geom.invBindMatrices[b][k] = readF32LE(mp + static_cast<std::size_t>(k) * 4u);
+                }
+                // RenderWare encode des flags dans m[3], m[7], m[11] : forcer la ligne affine (0,0,0,1)
+                geom.invBindMatrices[b][3] = 0.0f;
+                geom.invBindMatrices[b][7] = 0.0f;
+                geom.invBindMatrices[b][11] = 0.0f;
+                geom.invBindMatrices[b][15] = 1.0f;
+            }
+            return true;
+        }
+    }
+
+    // 2. Format PC standard RenderWare 3.6 :
+    //    uint8 numBones, uint8 numUsedBones, uint8 maxWeights, uint8 pad, uint8 usedBones[numUsedBones],
+    //    uint8 vertexBoneIndices[numVerts*4], float vertexBoneWeights[numVerts*4], float invBind[numBones*16]
+    const uint8_t numBones = buf[start + 0u];
+    const uint8_t numUsed = buf[start + 1u];
+    if (numBones > 0u && numBones <= 128u && numVerts > 0u && numVerts <= 100000u) {
+        const std::size_t idxOff = 4u + static_cast<std::size_t>(numUsed);
+        const std::size_t wOff = idxOff + static_cast<std::size_t>(numVerts) * 4u;
+        const std::size_t matOff = wOff + static_cast<std::size_t>(numVerts) * 16u;
+        const std::size_t need = matOff + static_cast<std::size_t>(numBones) * 64u;
+        if (need <= size) {
+            geom.boneIndices.resize(numVerts);
+            geom.boneWeights.resize(numVerts);
+            for (uint32_t v = 0; v < numVerts; ++v) {
+                for (int k = 0; k < 4; ++k) {
+                    geom.boneIndices[v][k] = buf[start + idxOff + static_cast<std::size_t>(v) * 4u + k];
+                    geom.boneWeights[v][k] = readF32LE(buf + start + wOff + (static_cast<std::size_t>(v) * 4u + k) * 4u);
+                }
+            }
+            geom.invBindMatrices.resize(numBones);
+            for (uint32_t b = 0; b < numBones; ++b) {
+                const uint8_t* mp = buf + start + matOff + static_cast<std::size_t>(b) * 64u;
+                for (int k = 0; k < 16; ++k) {
+                    geom.invBindMatrices[b][k] = readF32LE(mp + static_cast<std::size_t>(k) * 4u);
+                }
+                geom.invBindMatrices[b][3] = 0.0f;
+                geom.invBindMatrices[b][7] = 0.0f;
+                geom.invBindMatrices[b][11] = 0.0f;
+                geom.invBindMatrices[b][15] = 1.0f;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 bool parseMobileNativeData(
     const uint8_t* buf,
     std::size_t start,
@@ -293,6 +369,8 @@ bool parseMobileNativeData(
     std::size_t totalBufSize,
     uint32_t expectedVerts,
     std::vector<RwVertex>& outVertices,
+    std::vector<std::array<uint8_t, 4>>& outBoneIndices,
+    std::vector<std::array<float, 4>>& outBoneWeights,
     std::size_t& outConsumedSize) {
     outConsumedSize = declaredSize;
     if (declaredSize < 4u || start + 4u > totalBufSize) {
@@ -355,6 +433,17 @@ bool parseMobileNativeData(
     }
 
     outVertices.assign(vertCount, RwVertex{});
+    bool hasSkinAttrs = false;
+    for (const auto& attr : attribs) {
+        if (attr.usage == 4u || attr.usage == 5u) {
+            hasSkinAttrs = true;
+            break;
+        }
+    }
+    if (hasSkinAttrs) {
+        outBoneIndices.assign(vertCount, std::array<uint8_t, 4>{0, 0, 0, 0});
+        outBoneWeights.assign(vertCount, std::array<float, 4>{1.0f, 0.0f, 0.0f, 0.0f});
+    }
     const uint8_t* vbase = buf + start + headerBytes;
 
     for (uint32_t v = 0; v < vertCount; ++v) {
@@ -402,6 +491,32 @@ bool parseMobileNativeData(
                     dst.g = ap[1];
                     dst.b = ap[2];
                     dst.a = ap[3];
+                }
+            } else if (attr.usage == 4u && hasSkinAttrs) {
+                // BoneWeights (uint16/65535 pour fam1/ryder/smoke, uint8/255 pour fam2/sweet)
+                if (attr.dataType == 4u && rem >= 8u) {
+                    outBoneWeights[v][0] = static_cast<float>(readU16LE(ap + 0u)) / 65535.0f;
+                    outBoneWeights[v][1] = static_cast<float>(readU16LE(ap + 2u)) / 65535.0f;
+                    outBoneWeights[v][2] = static_cast<float>(readU16LE(ap + 4u)) / 65535.0f;
+                    outBoneWeights[v][3] = static_cast<float>(readU16LE(ap + 6u)) / 65535.0f;
+                } else if (attr.dataType == 2u && rem >= 4u) {
+                    outBoneWeights[v][0] = static_cast<float>(ap[0]) / 255.0f;
+                    outBoneWeights[v][1] = static_cast<float>(ap[1]) / 255.0f;
+                    outBoneWeights[v][2] = static_cast<float>(ap[2]) / 255.0f;
+                    outBoneWeights[v][3] = static_cast<float>(ap[3]) / 255.0f;
+                } else if (attr.dataType == 0u && rem >= 16u) {
+                    outBoneWeights[v][0] = readF32LE(ap + 0u);
+                    outBoneWeights[v][1] = readF32LE(ap + 4u);
+                    outBoneWeights[v][2] = readF32LE(ap + 8u);
+                    outBoneWeights[v][3] = readF32LE(ap + 12u);
+                }
+            } else if (attr.usage == 5u && hasSkinAttrs) {
+                // BoneIndices (4 x uint8)
+                if (attr.dataType == 2u && rem >= 4u) {
+                    outBoneIndices[v][0] = ap[0];
+                    outBoneIndices[v][1] = ap[1];
+                    outBoneIndices[v][2] = ap[2];
+                    outBoneIndices[v][3] = ap[3];
                 }
             }
         }
@@ -522,7 +637,8 @@ ParsedGeometry parseGeometry(
                 if (ech.type == kRwNativeData) {
                     std::size_t consumed = ech.size;
                     if (parseMobileNativeData(
-                            buf, ech.dataOffset, ech.size, totalBufSize, numVerts, geom.vertices, consumed)) {
+                            buf, ech.dataOffset, ech.size, totalBufSize, numVerts,
+                            geom.vertices, geom.boneIndices, geom.boneWeights, consumed)) {
                         geom.isMobileNative = true;
                         if (consumed > ech.size) {
                             const std::size_t overflow = consumed - ech.size;
@@ -533,6 +649,8 @@ ParsedGeometry parseGeometry(
                             continue;
                         }
                     }
+                } else if (ech.type == kRwSkinPlg) {
+                    parseSkinPlg(buf, ech.dataOffset, ech.size, numVerts, geom);
                 } else if (ech.type == kRwBinMeshPlg) {
                     binMeshChunks.push_back(ech);
                 }
@@ -604,6 +722,7 @@ bool DffParser::parseClump(
     }
 
     std::vector<RwFrameNode> frames;
+    std::vector<std::pair<uint32_t, int32_t>> hanimBoneIdxToId;  // (boneIndex, boneId)
     std::vector<ParsedGeometry> geometries;
     std::vector<ParsedAtomic> atomics;
 
@@ -614,6 +733,7 @@ bool DffParser::parseClump(
         if (ch.type == kRwFrameList) {
             std::size_t fpos = ch.dataOffset;
             ChunkHeader fch{};
+            std::size_t extFrameIdx = 0;
             while (readChunkHeader(data, ch.nextOffset, fpos, fch)) {
                 if (fch.type == kRwStruct && fch.size >= 4u) {
                     const uint32_t fcount = readU32LE(data + fch.dataOffset);
@@ -631,7 +751,32 @@ bool DffParser::parseClump(
                             frames[i].parent = readI32LE(fp + 48u);
                         }
                     }
-                    break;
+                } else if (fch.type == kRwExtension) {
+                    // Extension de la frame extFrameIdx : lit HAnimPLG (0x011E) pour le squelette
+                    std::size_t subPos = fch.dataOffset;
+                    ChunkHeader subCh{};
+                    while (readChunkHeader(data, fch.nextOffset, subPos, subCh)) {
+                        if (subCh.type == kRwHAnimPlg && subCh.size >= 12u) {
+                            const int32_t nodeId = readI32LE(data + subCh.dataOffset + 4u);
+                            const uint32_t nodeCount = readU32LE(data + subCh.dataOffset + 8u);
+                            if (extFrameIdx < frames.size()) {
+                                frames[extFrameIdx].boneId = nodeId;
+                            }
+                            if (nodeCount > 0u && nodeCount <= 256u &&
+                                20u + static_cast<std::size_t>(nodeCount) * 12u <= subCh.size) {
+                                hanimBoneIdxToId.clear();
+                                hanimBoneIdxToId.reserve(nodeCount);
+                                for (uint32_t bi = 0; bi < nodeCount; ++bi) {
+                                    const uint8_t* bp = data + subCh.dataOffset + 20u + static_cast<std::size_t>(bi) * 12u;
+                                    const int32_t bId = readI32LE(bp + 0u);
+                                    const uint32_t bIdx = readU32LE(bp + 4u);
+                                    hanimBoneIdxToId.emplace_back(bIdx, bId);
+                                }
+                            }
+                        }
+                        subPos = subCh.nextOffset;
+                    }
+                    ++extFrameIdx;
                 }
                 fpos = fch.nextOffset;
             }
@@ -710,7 +855,16 @@ bool DffParser::parseClump(
             outMesh.isMobileNative = true;
         }
 
-        const bool hasXf = (at.frameIndex >= 0 && static_cast<std::size_t>(at.frameIndex) < frameWorld.size());
+        const bool geomHasSkin =
+            !g.invBindMatrices.empty() &&
+            g.boneIndices.size() == g.vertices.size() &&
+            g.boneWeights.size() == g.vertices.size() &&
+            !frames.empty() &&
+            !hanimBoneIdxToId.empty();
+
+        // Pour un maillage skinné (personnage GTA:SA), les sommets restent dans l'espace bind-pose
+        // afin que worldMat[bone] * invBind[bone] * vertex produise la pose debout exacte.
+        const bool hasXf = !geomHasSkin && (at.frameIndex >= 0 && static_cast<std::size_t>(at.frameIndex) < frameWorld.size());
         const Mat4x4 xf = hasXf ? frameWorld[static_cast<std::size_t>(at.frameIndex)] : Mat4x4{};
 
         const uint32_t baseVertex = static_cast<uint32_t>(outMesh.vertices.size());
@@ -730,6 +884,28 @@ bool DffParser::parseClump(
             minY = std::min(minY, tv.py); maxY = std::max(maxY, tv.py);
             minZ = std::min(minZ, tv.pz); maxZ = std::max(maxZ, tv.pz);
             outMesh.vertices.push_back(tv);
+        }
+
+        if (geomHasSkin && outMesh.skin.frames.empty()) {
+            outMesh.skin.frames.resize(frames.size());
+            for (std::size_t fi = 0; fi < frames.size(); ++fi) {
+                outMesh.skin.frames[fi].parent = frames[fi].parent;
+                outMesh.skin.frames[fi].boneId = frames[fi].boneId;
+                outMesh.skin.frames[fi].restLocal = fromFrame(frames[fi]).m;
+            }
+            outMesh.skin.invBindMatrices = g.invBindMatrices;
+            outMesh.skin.boneIdxToFrame.assign(g.invBindMatrices.size(), 0);
+            for (const auto& [bIdx, bId] : hanimBoneIdxToId) {
+                if (bIdx >= outMesh.skin.boneIdxToFrame.size()) continue;
+                for (std::size_t fi = 0; fi < frames.size(); ++fi) {
+                    if (frames[fi].boneId == bId) {
+                        outMesh.skin.boneIdxToFrame[bIdx] = static_cast<int32_t>(fi);
+                        break;
+                    }
+                }
+            }
+            outMesh.skin.vertexBoneIndices = g.boneIndices;
+            outMesh.skin.vertexBoneWeights = g.boneWeights;
         }
 
         for (const auto& sm : g.subMeshes) {

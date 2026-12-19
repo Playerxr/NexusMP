@@ -49,10 +49,14 @@ public:
     void onDrawFrame();
     void releaseGlResources();
 
-    // Contrôles tactiles (joystick déplacement + drag caméra + élévation)
+    // Contrôles tactiles (joystick déplacement + drag caméra + saut/sprint/mode/skin)
     void setMoveInput(float strafeX, float forwardY, float verticalZ);
     void addLookDelta(float deltaYawDeg, float deltaPitchDeg);
     void teleportTo(float x, float y, float z, float yawDeg = 0.0f);
+    void setControlMode(bool thirdPerson);
+    void setSprinting(bool sprinting);
+    void triggerJump();
+    void setPlayerSkin(const std::string& skinNameLower);
 
     // Entités dynamiques temps réel issues de MtaClientSession (véhicules, joueurs distants, objets)
     void setDynamicEntities(std::vector<DynamicRenderEntity> entities);
@@ -60,9 +64,10 @@ public:
     // Télémétrie JSON (zone San Andreas, caméra, stats streaming GPU/RenderWare)
     std::string buildRendererSnapshotJson() const;
 
-    // Position et orientation courantes de la caméra dans le repère San Andreas (Z-up)
+    // Position et orientation courantes (du personnage en mode 3P, ou de la caméra en mode libre)
     void getCameraPosition(float& outX, float& outY, float& outZ) const;
     void getCameraState(float& outX, float& outY, float& outZ, float& outYawDeg, float& outPitchDeg) const;
+    void getPlayerWorldState(float& outX, float& outY, float& outZ, float& outHeadingDeg, float& outPitchDeg) const;
 
 private:
     struct GpuSubMesh {
@@ -95,12 +100,27 @@ private:
     mutable std::mutex m_stateMutex;
     mta_port::rw::RwWorldStreamer m_streamer;
 
-    // État caméra (démarre à Grove Street, Ganton, Los Santos)
+    // État personnage jouable 3e personne (démarre sur Grove Street, Ganton, Los Santos)
+    bool m_thirdPersonMode{true};
+    std::string m_playerSkinLower{"fam1"};
+    float m_playerX{2489.0f};
+    float m_playerY{-1668.0f};
+    float m_playerZ{12.8f};
+    float m_playerVelZ{0.0f};
+    float m_playerHeadingDeg{180.0f};
+    bool m_isGrounded{false};
+    bool m_needsGroundSnap{true};
+    bool m_isSprinting{false};
+    bool m_jumpRequested{false};
+    float m_animTimeSec{0.0f};
+    std::string m_activeAnimName{"idle_stance"};
+
+    // État caméra (orbite derrière le personnage en 3P, ou caméra libre)
     float m_camX{2495.0f};
-    float m_camY{-1686.0f};
-    float m_camZ{17.5f};
+    float m_camY{-1668.0f};
+    float m_camZ{15.5f};
     float m_yawDeg{180.0f};
-    float m_pitchDeg{-8.0f};
+    float m_pitchDeg{-14.0f};
     float m_moveStrafe{0.0f};
     float m_moveForward{0.0f};
     float m_moveVertical{0.0f};
@@ -124,6 +144,9 @@ private:
     GLint m_uCamPosLoc{-1};
     GLint m_uAlphaTestLoc{-1};
     GLuint m_whiteTex{0};
+    GLuint m_playerSkinnedVbo{0};
+    std::size_t m_playerSkinnedVboCap{0};
+    std::vector<mta_port::rw::RwVertex> m_playerSkinnedVerts;
     bool m_glInitialized{false};
     bool m_pendingGlReset{false};
 

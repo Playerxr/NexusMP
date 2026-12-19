@@ -88,6 +88,33 @@ struct RwSubMesh {
     std::vector<uint32_t> indices;  // liste de triangles (multiple de 3)
 };
 
+struct RwSkeletonFrame {
+    int32_t parent{-1};
+    int32_t boneId{-1};
+    std::array<float, 16> restLocal{
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f
+    };
+};
+
+struct RwSkinData {
+    std::vector<RwSkeletonFrame> frames;
+    std::vector<int32_t> boneIdxToFrame;
+    std::vector<std::array<float, 16>> invBindMatrices;
+    std::vector<std::array<uint8_t, 4>> vertexBoneIndices;
+    std::vector<std::array<float, 4>> vertexBoneWeights;
+
+    bool valid() const noexcept {
+        return !frames.empty() &&
+               !boneIdxToFrame.empty() &&
+               !invBindMatrices.empty() &&
+               !vertexBoneIndices.empty() &&
+               vertexBoneIndices.size() == vertexBoneWeights.size();
+    }
+};
+
 struct RwMesh {
     std::string modelName;
     std::vector<RwVertex> vertices;
@@ -95,6 +122,11 @@ struct RwMesh {
     std::array<float, 3> boundCenter{0.0f, 0.0f, 0.0f};
     float boundRadius{1.0f};
     bool isMobileNative{false};
+    RwSkinData skin;
+
+    bool isSkinned() const noexcept {
+        return skin.valid() && skin.vertexBoneIndices.size() == vertices.size();
+    }
 
     std::size_t totalTriangleCount() const noexcept {
         std::size_t sum = 0;
@@ -126,6 +158,7 @@ struct RwWorldStats {
     std::size_t totalMapInstances{0};
     std::size_t texDbDatabasesLoaded{0};
     std::size_t texDbTexturesIndexed{0};
+    std::size_t ifpAnimationsLoaded{0};
     std::size_t cachedMeshes{0};
     std::size_t cachedTextures{0};
     std::string lastError;
