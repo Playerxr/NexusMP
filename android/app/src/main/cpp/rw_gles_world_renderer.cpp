@@ -22,8 +22,8 @@ namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kDegToRad = kPi / 180.0f;
-constexpr std::size_t kMaxGpuMeshes = 256u;
-constexpr std::size_t kMaxGpuTextures = 384u;
+constexpr std::size_t kMaxGpuMeshes = 768u;
+constexpr std::size_t kMaxGpuTextures = 1024u;
 
 const char* kVertShaderSrc = R"(#version 300 es
 precision highp float;
@@ -62,13 +62,14 @@ in vec4 vColor;
 uniform sampler2D uTex;
 uniform vec4 uDiffuse;
 uniform vec3 uCamPos;
+uniform float uAlphaTest;
 
 out vec4 fragColor;
 
 void main() {
     vec4 texSample = texture(uTex, vUv);
-    float alpha = texSample.a * uDiffuse.a * vColor.a;
-    if (alpha < 0.15) {
+    float alpha = texSample.a * uDiffuse.a;
+    if (uAlphaTest > 0.0 && alpha < uAlphaTest) {
         discard;
     }
 
@@ -82,11 +83,11 @@ void main() {
 
     // Brouillard atmosphérique chaud façon Los Santos
     float dist = length(vWorldPos - uCamPos);
-    float fogFactor = clamp((dist - 85.0) / 150.0, 0.0, 0.88);
+    float fogFactor = clamp((dist - 135.0) / 230.0, 0.0, 0.86);
     vec3 skyFog = vec3(0.56, 0.73, 0.90);
     vec3 finalRgb = mix(baseRgb, skyFog, fogFactor);
 
-    fragColor = vec4(finalRgb, alpha);
+    fragColor = vec4(finalRgb, uAlphaTest > 0.0 ? alpha : 1.0);
 }
 )";
 
@@ -299,6 +300,7 @@ bool RwGlesWorldRenderer::initShaders() {
     m_uDiffuseLoc = glGetUniformLocation(m_program, "uDiffuse");
     m_uTexLoc = glGetUniformLocation(m_program, "uTex");
     m_uCamPosLoc = glGetUniformLocation(m_program, "uCamPos");
+    m_uAlphaTestLoc = glGetUniformLocation(m_program, "uAlphaTest");
     return true;
 }
 
@@ -323,9 +325,9 @@ void RwGlesWorldRenderer::releaseGlResources() {
     }
     m_gpuMeshes.clear();
 
-    for (auto& [k, tid] : m_gpuTextures) {
-        if (tid && tid != m_whiteTex) {
-            glDeleteTextures(1, &tid);
+    for (auto& [k, gt] : m_gpuTextures) {
+        if (gt.id && gt.id != m_whiteTex) {
+            glDeleteTextures(1, &gt.id);
         }
     }
     m_gpuTextures.clear();
@@ -428,7 +430,7 @@ void RwGlesWorldRenderer::refreshVisibleInstancesIfNeeded() {
         return;
     }
 
-    const auto ptrs = m_streamer.queryNearbyInstances(cx, cy, cz, 155.0f, 110u);
+    const auto ptrs = m_streamer.queryNearbyInstances(cx, cy, cz, 220.0f, 340u);
     std::vector<mta_port::rw::RwMapInstance> copies;
     copies.reserve(ptrs.size());
     for (const auto* p : ptrs) {
@@ -503,33 +505,33 @@ RwGlesWorldRenderer::GpuMesh* RwGlesWorldRenderer::getOrUploadGpuMesh(
     return inserted.first->second.valid ? &inserted.first->second : nullptr;
 }
 
-GLuint RwGlesWorldRenderer::getOrUploadGpuTexture(
+RwGlesWorldRenderer::GpuTexture RwGlesWorldRenderer::getOrUploadGpuTexture(
     const std::string& texNameLower,
     const std::string& txdHintLower,
     int& texBudget) {
     if (texNameLower.empty()) {
-        return m_whiteTex;
+        return GpuTexture{m_whiteTex, false};
     }
     const auto it = m_gpuTextures.find(texNameLower);
     if (it != m_gpuTextures.end()) {
-        return it->second ? it->second : m_whiteTex;
+        return it->second.id ? it->second : GpuTexture{m_whiteTex, false};
     }
     if (texBudget <= 0) {
-        return m_whiteTex;
+        return GpuTexture{m_whiteTex, false};
     }
     --texBudget;
 
     if (m_gpuTextures.size() >= kMaxGpuTextures) {
-        for (auto& [k, tid] : m_gpuTextures) {
-            if (tid && tid != m_whiteTex) glDeleteTextures(1, &tid);
+        for (auto& [k, gt] : m_gpuTextures) {
+            if (gt.id && gt.id != m_whiteTex) glDeleteTextures(1, &gt.id);
         }
         m_gpuTextures.clear();
     }
 
     auto cpuTex = m_streamer.loadTextureRgba(texNameLower, txdHintLower);
     if (!cpuTex || cpuTex->rgba.empty() || cpuTex->width == 0 || cpuTex->height == 0) {
-        m_gpuTextures[texNameLower] = 0;
-        return m_whiteTex;
+        m_gpuTextures[texNameLower] = GpuTexture{0, false};
+        return GpuTexture{m_whiteTex, false};
     }
 
     GLuint tid = 0;
@@ -547,8 +549,9 @@ GLuint RwGlesWorldRenderer::getOrUploadGpuTexture(
         cpuTex->rgba.data());
     glGenerateMipmap(GL_TEXTURE_2D);
 
-    m_gpuTextures[texNameLower] = tid;
-    return tid;
+    const GpuTexture entry{tid, cpuTex->hasAlpha};
+    m_gpuTextures[texNameLower] = entry;
+    return entry;
 }
 
 void RwGlesWorldRenderer::onDrawFrame() {
@@ -591,8 +594,8 @@ void RwGlesWorldRenderer::onDrawFrame() {
             }
         }
         m_gpuMeshes.clear();
-        for (auto& [k, tid] : m_gpuTextures) {
-            if (tid && tid != m_whiteTex) glDeleteTextures(1, &tid);
+        for (auto& [k, gt] : m_gpuTextures) {
+            if (gt.id && gt.id != m_whiteTex) glDeleteTextures(1, &gt.id);
         }
         m_gpuTextures.clear();
     }
@@ -626,7 +629,7 @@ void RwGlesWorldRenderer::onDrawFrame() {
     const float dirZ = std::sin(pitchRad);
 
     const float aspect = static_cast<float>(m_viewportW) / static_cast<float>(std::max(1, m_viewportH));
-    const Mat4 proj = perspectiveMat4(68.0f, aspect, 0.35f, 320.0f);
+    const Mat4 proj = perspectiveMat4(68.0f, aspect, 0.35f, 420.0f);
     const Mat4 view = lookAtZUp(cx, cy, cz, cx + dirX, cy + dirY, cz + dirZ);
     const Mat4 vp = mulMat4(proj, view);
 
@@ -640,10 +643,22 @@ void RwGlesWorldRenderer::onDrawFrame() {
     glEnableVertexAttribArray(2);
     glEnableVertexAttribArray(3);
 
-    int meshUploadBudget = 6;
-    int texUploadBudget = 8;
+    int meshUploadBudget = 12;
+    int texUploadBudget = 16;
     uint32_t drawCalls = 0;
     uint32_t trisRendered = 0;
+
+    struct DeferredAlphaDraw {
+        const GpuMesh* mesh;
+        const GpuSubMesh* subMesh;
+        GLuint texId;
+        Mat4 model;
+        Mat4 mvp;
+    };
+    std::vector<DeferredAlphaDraw> alphaDraws;
+    alphaDraws.reserve(128u);
+    glDisable(GL_BLEND);
+    glUniform1f(m_uAlphaTestLoc, 0.0f);
 
     for (const auto& inst : instances) {
         GpuMesh* gm = getOrUploadGpuMesh(inst.modelNameLower, meshUploadBudget);
@@ -669,8 +684,12 @@ void RwGlesWorldRenderer::onDrawFrame() {
         const std::string txdHint = def ? def->txdNameLower : "";
 
         for (const auto& sm : gm->subMeshes) {
-            GLuint texId = getOrUploadGpuTexture(sm.textureNameLower, txdHint, texUploadBudget);
-            glBindTexture(GL_TEXTURE_2D, texId);
+            const GpuTexture gt = getOrUploadGpuTexture(sm.textureNameLower, txdHint, texUploadBudget);
+            if (gt.hasAlpha || sm.diffuse[3] < 0.98f) {
+                alphaDraws.push_back(DeferredAlphaDraw{gm, &sm, gt.id, model, mvp});
+                continue;
+            }
+            glBindTexture(GL_TEXTURE_2D, gt.id);
             glUniform4fv(m_uDiffuseLoc, 1, sm.diffuse);
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, sm.ibo);
             glDrawElements(GL_TRIANGLES, sm.indexCount, GL_UNSIGNED_INT, nullptr);
@@ -680,8 +699,35 @@ void RwGlesWorldRenderer::onDrawFrame() {
     }
 
     // Passe 2 : entités multijoueurs MTA temps réel (véhicules, joueurs distants, peds, objets)
-    int dynMeshBudget = 4;
-    int dynTexBudget = 6;
+    if (!alphaDraws.empty()) {
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glUniform1f(m_uAlphaTestLoc, 0.35f);
+        const GLsizei astride = static_cast<GLsizei>(sizeof(mta_port::rw::RwVertex));
+        for (const auto& ad : alphaDraws) {
+            glBindBuffer(GL_ARRAY_BUFFER, ad.mesh->vbo);
+            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, astride,
+                                  reinterpret_cast<const void*>(offsetof(mta_port::rw::RwVertex, px)));
+            glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, astride,
+                                  reinterpret_cast<const void*>(offsetof(mta_port::rw::RwVertex, nx)));
+            glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, astride,
+                                  reinterpret_cast<const void*>(offsetof(mta_port::rw::RwVertex, u)));
+            glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, astride,
+                                  reinterpret_cast<const void*>(offsetof(mta_port::rw::RwVertex, r)));
+            glUniformMatrix4fv(m_uModelLoc, 1, GL_FALSE, ad.model.data());
+            glUniformMatrix4fv(m_uMvpLoc, 1, GL_FALSE, ad.mvp.data());
+            glBindTexture(GL_TEXTURE_2D, ad.texId);
+            glUniform4fv(m_uDiffuseLoc, 1, ad.subMesh->diffuse);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ad.subMesh->ibo);
+            glDrawElements(GL_TRIANGLES, ad.subMesh->indexCount, GL_UNSIGNED_INT, nullptr);
+            ++drawCalls;
+            trisRendered += static_cast<uint32_t>(ad.subMesh->indexCount / 3);
+        }
+    }
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    int dynMeshBudget = 6;
+    int dynTexBudget = 8;
     uint32_t dynRendered = 0;
 
     for (const auto& ent : dynEntities) {
@@ -733,8 +779,9 @@ void RwGlesWorldRenderer::onDrawFrame() {
                               reinterpret_cast<const void*>(offsetof(mta_port::rw::RwVertex, r)));
 
         for (const auto& sm : gm->subMeshes) {
-            GLuint texId = getOrUploadGpuTexture(sm.textureNameLower, txdHint, dynTexBudget);
-            glBindTexture(GL_TEXTURE_2D, texId);
+            const GpuTexture gt = getOrUploadGpuTexture(sm.textureNameLower, txdHint, dynTexBudget);
+            glUniform1f(m_uAlphaTestLoc, (gt.hasAlpha || sm.diffuse[3] < 0.98f) ? 0.25f : 0.0f);
+            glBindTexture(GL_TEXTURE_2D, gt.id);
             float diff[4] = {sm.diffuse[0], sm.diffuse[1], sm.diffuse[2], sm.diffuse[3]};
             // Couleur primaire véhicule GTA:SA (marqueur RenderWare RGB 60,255,0 -> couleur MTA synchronisée)
             if (ent.entityType == 2u && diff[0] < 0.30f && diff[1] > 0.90f && diff[2] < 0.15f) {

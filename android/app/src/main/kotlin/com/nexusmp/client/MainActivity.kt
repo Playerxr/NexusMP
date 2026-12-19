@@ -79,7 +79,7 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            MaterialTheme {
+            MaterialTheme(colorScheme = androidx.compose.material3.darkColorScheme()) {
                 MtaAndroidPortRoot(
                     sandboxDataDir = sandboxDataDir,
                     userGtaDataDir = userGtaDataDir,
@@ -519,7 +519,7 @@ private fun MtaPortDiagnosticScreen(
                     }
                 }
                 Text(
-                    text = "Serveur: '${sessServerName.ifEmpty { "-" }}' • LocalID=$sessLocalId • RootID=$sessRootId • Paquets RX=$sessPktsRx • Ressources: ${if (sessResources.isEmpty()) "-" else sessResources.joinToString()}",
+                    text = "Serveur: '${sessServerName.ifEmpty { "-" }}' • LocalID=${if (sessLocalId < 0L || sessLocalId == 4294967295L) "-" else sessLocalId.toString()} • RootID=${if (sessRootId < 0L || sessRootId == 4294967295L) "-" else sessRootId.toString()} • Paquets RX=$sessPktsRx • Ressources: ${if (sessResources.isEmpty()) "-" else sessResources.joinToString()}",
                     color = Color(0xFFCBD5E1),
                     fontSize = 11.sp
                 )

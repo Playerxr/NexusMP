@@ -198,7 +198,19 @@ bool IdeIplWorld::parseIdeText(const std::string& content) {
             }
         } else if (section == Section::TOBJ) {
             def.kind = RwModelKind::TIMED_OBJECT;
-            if (fields.size() >= 5) {
+            // GTA:SA tobj: id, model, txd, drawDist, flags, timeOn, timeOff
+            //          OU  id, model, txd, meshCount, drawDist, flags, timeOn, timeOff
+            if (fields.size() >= 8) {
+                def.drawDistance = std::strtof(fields[4].c_str(), nullptr);
+                def.flags = static_cast<uint32_t>(std::strtoul(fields[5].c_str(), nullptr, 10));
+                def.timeOn = static_cast<int8_t>(std::strtol(fields[6].c_str(), nullptr, 10));
+                def.timeOff = static_cast<int8_t>(std::strtol(fields[7].c_str(), nullptr, 10));
+            } else if (fields.size() >= 7) {
+                def.drawDistance = std::strtof(fields[3].c_str(), nullptr);
+                def.flags = static_cast<uint32_t>(std::strtoul(fields[4].c_str(), nullptr, 10));
+                def.timeOn = static_cast<int8_t>(std::strtol(fields[5].c_str(), nullptr, 10));
+                def.timeOff = static_cast<int8_t>(std::strtol(fields[6].c_str(), nullptr, 10));
+            } else if (fields.size() >= 5) {
                 def.drawDistance = std::strtof(fields[3].c_str(), nullptr);
                 def.flags = static_cast<uint32_t>(std::strtoul(fields[4].c_str(), nullptr, 10));
             }
@@ -341,11 +353,12 @@ std::vector<const RwMapInstance*> IdeIplWorld::queryInstancesNear(
     float radius,
     std::size_t maxResults,
     int32_t interiorFilter,
-    bool skipLodProxies) const {
+    bool skipLodProxies,
+    int gameHour) const {
     const float r2 = radius * radius;
     struct Candidate {
         const RwMapInstance* inst;
-        float dist2;
+        float sortScore;
     };
     std::vector<Candidate> candidates;
     candidates.reserve(std::min<std::size_t>(maxResults * 2u, 1024u));
@@ -364,13 +377,34 @@ std::vector<const RwMapInstance*> IdeIplWorld::queryInstancesNear(
         const float dy = inst.posY - y;
         const float dz = inst.posZ - z;
         const float d2 = dx * dx + dy * dy + dz * dz;
-        if (d2 <= r2) {
-            candidates.push_back(Candidate{&inst, d2});
+        if (d2 > r2) {
+            continue;
         }
+
+        float drawDist = 120.0f;
+        if (const RwModelDef* def = findModelDef(inst.modelId)) {
+            // Filtre les objets temporels TOBJ hors plage horaire (évite le Z-fighting jour/nuit)
+            if (!def->isActiveAtHour(gameHour)) {
+                continue;
+            }
+            if (def->drawDistance > 1.0f) {
+                drawDist = def->drawDistance;
+                // Ne gaspille pas le budget sur de petits props (dd=40m) situés à 150m
+                const float maxDraw = std::min(radius, std::max(drawDist + 30.0f, 75.0f));
+                if (d2 > maxDraw * maxDraw) {
+                    continue;
+                }
+            }
+        }
+
+        // Priorise les grandes tuiles structurelles (routes, sols, bâtiments dd >= 110m)
+        // devant les petits props (poubelles, clôtures, bancs) afin de ne jamais trouer le sol
+        const float weight = (drawDist >= 115.0f) ? 0.38f : ((drawDist >= 85.0f) ? 0.72f : 1.0f);
+        candidates.push_back(Candidate{&inst, d2 * weight});
     }
 
     std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
-        return a.dist2 < b.dist2;
+        return a.sortScore < b.sortScore;
     });
 
     if (candidates.size() > maxResults) {

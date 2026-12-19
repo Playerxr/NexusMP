@@ -289,10 +289,13 @@ void parseBinMesh(
 bool parseMobileNativeData(
     const uint8_t* buf,
     std::size_t start,
-    std::size_t size,
+    std::size_t declaredSize,
+    std::size_t totalBufSize,
     uint32_t expectedVerts,
-    std::vector<RwVertex>& outVertices) {
-    if (size < 4u) {
+    std::vector<RwVertex>& outVertices,
+    std::size_t& outConsumedSize) {
+    outConsumedSize = declaredSize;
+    if (declaredSize < 4u || start + 4u > totalBufSize) {
         return false;
     }
     const uint32_t numAttribs = readU32LE(buf + start);
@@ -300,7 +303,7 @@ bool parseMobileNativeData(
         return false;
     }
     const std::size_t headerBytes = 4u + static_cast<std::size_t>(numAttribs) * 24u;
-    if (headerBytes >= size) {
+    if (headerBytes >= declaredSize || start + headerBytes > totalBufSize) {
         return false;
     }
 
@@ -331,7 +334,20 @@ bool parseMobileNativeData(
         return false;
     }
 
-    const std::size_t dataBytes = size - headerBytes;
+    // Bug bien connu des DFF GTA:SA Mobile (War Drum) avec couleurs nocturnes (usage=6) :
+    // l'en-tête 0x0510 (et ses chunks parents) sous-déclare la taille de (24 + 4*numVerts)
+    // octets alors que l'intégralité du buffer de sommets suit bien dans le fichier .dff.
+    std::size_t effectiveSize = declaredSize;
+    if (expectedVerts > 0 && expectedVerts <= 500000u) {
+        const std::size_t expectedPayload =
+            headerBytes + static_cast<std::size_t>(expectedVerts) * static_cast<std::size_t>(stride);
+        if (expectedPayload > declaredSize && start + expectedPayload <= totalBufSize) {
+            effectiveSize = expectedPayload;
+        }
+    }
+    outConsumedSize = effectiveSize;
+
+    const std::size_t dataBytes = effectiveSize - headerBytes;
     const uint32_t availVerts = static_cast<uint32_t>(dataBytes / stride);
     const uint32_t vertCount = (expectedVerts > 0 && expectedVerts <= availVerts) ? expectedVerts : availVerts;
     if (vertCount == 0 || vertCount > 500000u) {
@@ -393,7 +409,13 @@ bool parseMobileNativeData(
     return true;
 }
 
-ParsedGeometry parseGeometry(const uint8_t* buf, std::size_t start, std::size_t end) {
+ParsedGeometry parseGeometry(
+    const uint8_t* buf,
+    std::size_t start,
+    std::size_t end,
+    std::size_t totalBufSize,
+    std::size_t& outOverflowBytes) {
+    outOverflowBytes = 0;
     ParsedGeometry geom{};
     uint32_t flags = 0;
     uint32_t numTris = 0;
@@ -401,8 +423,9 @@ ParsedGeometry parseGeometry(const uint8_t* buf, std::size_t start, std::size_t 
     std::vector<std::array<uint16_t, 4>> pcTris;  // v2, v1, matId, v3
 
     std::size_t pos = start;
+    std::size_t geomEnd = end;
     ChunkHeader ch{};
-    while (readChunkHeader(buf, end, pos, ch)) {
+    while (readChunkHeader(buf, geomEnd, pos, ch)) {
         if (ch.type == kRwStruct && ch.size >= 16u) {
             const uint8_t* s = buf + ch.dataOffset;
             flags = readU32LE(s + 0u);
@@ -491,28 +514,38 @@ ParsedGeometry parseGeometry(const uint8_t* buf, std::size_t start, std::size_t 
             }
         } else if (ch.type == kRwExtension) {
             std::size_t epos = ch.dataOffset;
+            std::size_t extEnd = ch.nextOffset;
             ChunkHeader ech{};
-            // Deux passes : d'abord NativeData (pour connaître vertices.size()), puis BinMesh
-            std::vector<ChunkHeader> extChunks;
-            while (readChunkHeader(buf, ch.nextOffset, epos, ech)) {
-                extChunks.push_back(ech);
+            // Collecte les BinMesh et décode NativeData en gérant l'overflow War Drum (usage=6)
+            std::vector<ChunkHeader> binMeshChunks;
+            while (readChunkHeader(buf, extEnd, epos, ech)) {
+                if (ech.type == kRwNativeData) {
+                    std::size_t consumed = ech.size;
+                    if (parseMobileNativeData(
+                            buf, ech.dataOffset, ech.size, totalBufSize, numVerts, geom.vertices, consumed)) {
+                        geom.isMobileNative = true;
+                        if (consumed > ech.size) {
+                            const std::size_t overflow = consumed - ech.size;
+                            outOverflowBytes += overflow;
+                            extEnd = std::min(totalBufSize, extEnd + overflow);
+                            geomEnd = std::min(totalBufSize, geomEnd + overflow);
+                            epos = ech.dataOffset + consumed;
+                            continue;
+                        }
+                    }
+                } else if (ech.type == kRwBinMeshPlg) {
+                    binMeshChunks.push_back(ech);
+                }
                 epos = ech.nextOffset;
             }
-            for (const auto& ec : extChunks) {
-                if (ec.type == kRwNativeData) {
-                    if (parseMobileNativeData(buf, ec.dataOffset, ec.size, numVerts, geom.vertices)) {
-                        geom.isMobileNative = true;
-                    }
-                }
+            for (const auto& ec : binMeshChunks) {
+                parseBinMesh(
+                    buf, ec.dataOffset, ec.size,
+                    static_cast<uint32_t>(geom.vertices.size()),
+                    geom.materials, geom.subMeshes);
             }
-            for (const auto& ec : extChunks) {
-                if (ec.type == kRwBinMeshPlg) {
-                    parseBinMesh(
-                        buf, ec.dataOffset, ec.size,
-                        static_cast<uint32_t>(geom.vertices.size()),
-                        geom.materials, geom.subMeshes);
-                }
-            }
+            pos = extEnd;
+            continue;
         }
         pos = ch.nextOffset;
     }
@@ -575,8 +608,9 @@ bool DffParser::parseClump(
     std::vector<ParsedAtomic> atomics;
 
     std::size_t pos = clump.dataOffset;
+    std::size_t clumpEnd = clump.nextOffset;
     ChunkHeader ch{};
-    while (readChunkHeader(data, clump.nextOffset, pos, ch)) {
+    while (readChunkHeader(data, clumpEnd, pos, ch)) {
         if (ch.type == kRwFrameList) {
             std::size_t fpos = ch.dataOffset;
             ChunkHeader fch{};
@@ -603,13 +637,23 @@ bool DffParser::parseClump(
             }
         } else if (ch.type == kRwGeometryList) {
             std::size_t gpos = ch.dataOffset;
+            std::size_t glistEnd = ch.nextOffset;
             ChunkHeader gch{};
-            while (readChunkHeader(data, ch.nextOffset, gpos, gch)) {
+            while (readChunkHeader(data, glistEnd, gpos, gch)) {
                 if (gch.type == kRwGeometry) {
-                    geometries.push_back(parseGeometry(data, gch.dataOffset, gch.nextOffset));
+                    std::size_t geomOverflow = 0;
+                    geometries.push_back(parseGeometry(data, gch.dataOffset, gch.nextOffset, size, geomOverflow));
+                    if (geomOverflow > 0) {
+                        glistEnd = std::min(size, glistEnd + geomOverflow);
+                        clumpEnd = std::min(size, clumpEnd + geomOverflow);
+                        gpos = std::min(size, gch.nextOffset + geomOverflow);
+                        continue;
+                    }
                 }
                 gpos = gch.nextOffset;
             }
+            pos = glistEnd;
+            continue;
         } else if (ch.type == kRwAtomic) {
             std::size_t apos = ch.dataOffset;
             ChunkHeader ach{};

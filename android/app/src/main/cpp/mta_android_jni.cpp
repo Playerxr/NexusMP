@@ -31,7 +31,13 @@ namespace {
 
 std::mutex gMtaMutex;
 mta_port::game_android::MtaAndroidGameBackend gGameBackend;
-mta_port::client_logic::MtaClientSession gMtaSession;
+// Construction paresseuse : CZoneNames dépend de tables statiques d'une autre unité de
+// compilation (static init order fiasco -> "Unknown • Unknown" observé sur téléphone).
+mta_port::client_logic::MtaClientSession& mtaSessionInstance() {
+    static mta_port::client_logic::MtaClientSession session;
+    return session;
+}
+#define gMtaSession (mtaSessionInstance())
 mta_port::android_gl::RwGlesWorldRenderer gRwRenderer;
 std::chrono::steady_clock::time_point gLastPureSyncSent{};
 constexpr float kDegToRad = 3.14159265f / 180.0f;

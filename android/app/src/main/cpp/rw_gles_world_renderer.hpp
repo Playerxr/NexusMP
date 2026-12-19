@@ -78,10 +78,15 @@ private:
         bool valid{false};
     };
 
+    struct GpuTexture {
+        GLuint id{0};
+        bool hasAlpha{false};
+    };
+
     bool initShaders();
     void ensureFallbackWhiteTexture();
     GpuMesh* getOrUploadGpuMesh(const std::string& modelNameLower, int& uploadBudget);
-    GLuint getOrUploadGpuTexture(
+    GpuTexture getOrUploadGpuTexture(
         const std::string& texNameLower,
         const std::string& txdHintLower,
         int& texBudget);
@@ -117,12 +122,13 @@ private:
     GLint m_uDiffuseLoc{-1};
     GLint m_uTexLoc{-1};
     GLint m_uCamPosLoc{-1};
+    GLint m_uAlphaTestLoc{-1};
     GLuint m_whiteTex{0};
     bool m_glInitialized{false};
     bool m_pendingGlReset{false};
 
     std::unordered_map<std::string, GpuMesh> m_gpuMeshes;
-    std::unordered_map<std::string, GLuint> m_gpuTextures;
+    std::unordered_map<std::string, GpuTexture> m_gpuTextures;
 
     // Statistiques frame courante
     uint32_t m_lastDrawCalls{0};

@@ -40,6 +40,22 @@ struct RwModelDef {
     float drawDistance{100.0f};
     uint32_t flags{0};
     RwModelKind kind{RwModelKind::OBJECT};
+    int8_t timeOn{-1};          // TOBJ : heure d'apparition (0-23), -1 si permanent
+    int8_t timeOff{-1};         // TOBJ : heure de disparition (0-23), -1 si permanent
+
+    bool isActiveAtHour(int hour) const noexcept {
+        if (kind != RwModelKind::TIMED_OBJECT || timeOn < 0 || timeOff < 0) {
+            return true;
+        }
+        const int h = ((hour % 24) + 24) % 24;
+        if (timeOn < timeOff) {
+            return h >= timeOn && h < timeOff;
+        }
+        if (timeOn > timeOff) {
+            return h >= timeOn || h < timeOff;
+        }
+        return true;
+    }
 };
 
 struct RwMapInstance {

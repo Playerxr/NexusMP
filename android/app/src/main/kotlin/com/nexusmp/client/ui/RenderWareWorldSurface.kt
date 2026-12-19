@@ -383,7 +383,7 @@ fun RenderWareWorldScreen(
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .safeDrawingPadding()
-                .padding(top = 56.dp, end = 12.dp),
+                .padding(top = 96.dp, end = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             kSanAndreasLandmarks.forEach { lm ->
@@ -404,7 +404,7 @@ fun RenderWareWorldScreen(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .safeDrawingPadding()
-                    .padding(top = 100.dp, start = 16.dp, end = 16.dp)
+                    .padding(top = 140.dp, start = 16.dp, end = 16.dp)
                     .background(Color(0xEE0F172A), RoundedCornerShape(12.dp))
                     .padding(8.dp),
                 verticalAlignment = Alignment.CenterVertically,

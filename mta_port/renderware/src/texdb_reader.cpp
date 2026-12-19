@@ -14,6 +14,8 @@ namespace mta_port::rw {
 
 namespace {
 
+constexpr uint32_t kGlUnsignedByteRgba   = 0x1401u;
+constexpr uint32_t kGlUnsignedShort565   = 0x8363u;
 constexpr uint32_t kGlCompressedRgbDxt1  = 0x83F0u;
 constexpr uint32_t kGlCompressedRgbaDxt1 = 0x83F1u;
 constexpr uint32_t kGlCompressedRgbaDxt3 = 0x83F2u;
@@ -92,6 +94,34 @@ std::size_t computeMipChainBytes(uint32_t w, uint32_t h, bool hasMips, std::size
         ch = std::max<uint32_t>(1u, ch / 2u);
     }
     return total;
+}
+
+std::size_t computeUncompressedMipChainBytes(uint32_t w, uint32_t h, bool hasMips, std::size_t bytesPerPixel) {
+    std::size_t total = 0;
+    uint32_t cw = std::max<uint32_t>(1u, w);
+    uint32_t ch = std::max<uint32_t>(1u, h);
+    while (true) {
+        total += static_cast<std::size_t>(cw) * ch * bytesPerPixel;
+        if (!hasMips || (cw == 1u && ch == 1u)) {
+            break;
+        }
+        cw = std::max<uint32_t>(1u, cw / 2u);
+        ch = std::max<uint32_t>(1u, ch / 2u);
+    }
+    return total;
+}
+
+void decodeRgb565ToRgba(const uint8_t* src, uint32_t width, uint32_t height, std::vector<uint8_t>& outRgba) {
+    const std::size_t pixelCount = static_cast<std::size_t>(width) * height;
+    outRgba.resize(pixelCount * 4u);
+    for (std::size_t i = 0; i < pixelCount; ++i) {
+        uint8_t r = 0, g = 0, b = 0;
+        unpackRgb565(readU16LE(src + i * 2u), r, g, b);
+        outRgba[i * 4u + 0u] = r;
+        outRgba[i * 4u + 1u] = g;
+        outRgba[i * 4u + 2u] = b;
+        outRgba[i * 4u + 3u] = 255u;
+    }
 }
 
 }  // namespace
@@ -515,22 +545,38 @@ bool MobileTexDb::loadTextureRgba(const std::string& nameLower, RwRgbaTexture& o
         }
     }
 
-    const bool isDxt1Rgb  = (glFormat == kGlCompressedRgbDxt1);
-    const bool isDxt1Rgba = (glFormat == kGlCompressedRgbaDxt1);
-    const bool isDxt3     = (glFormat == kGlCompressedRgbaDxt3);
-    const bool isDxt5     = (glFormat == kGlCompressedRgbaDxt5);
-    if (!isDxt1Rgb && !isDxt1Rgba && !isDxt3 && !isDxt5) {
+    const bool isDxt1Rgb   = (glFormat == kGlCompressedRgbDxt1);
+    const bool isDxt1Rgba  = (glFormat == kGlCompressedRgbaDxt1);
+    const bool isDxt3      = (glFormat == kGlCompressedRgbaDxt3);
+    const bool isDxt5      = (glFormat == kGlCompressedRgbaDxt5);
+    const bool isRgb565    = (glFormat == kGlUnsignedShort565);
+    const bool isRgba8888  = (glFormat == kGlUnsignedByteRgba);
+    if (!isDxt1Rgb && !isDxt1Rgba && !isDxt3 && !isDxt5 && !isRgb565 && !isRgba8888) {
         return false;
     }
 
-    const std::size_t blockBytes = (isDxt3 || isDxt5) ? 16u : 8u;
-    const std::size_t mip0Blocks =
-        std::max<std::size_t>(1u, (width + 3u) / 4u) *
-        std::max<std::size_t>(1u, (height + 3u) / 4u);
-    const std::size_t mip0Bytes = mip0Blocks * blockBytes;
-    const std::size_t fullChainBytes = computeMipChainBytes(width, height, hasMips, blockBytes);
+    std::size_t rleBlockBytes = 8u;
+    std::size_t mip0Bytes = 0;
+    std::size_t fullChainBytes = 0;
+    if (isRgb565) {
+        // Vérifié sur gta3.dxt.dat (145 textures 0x8363 : pool_table_cloth, radar00..143) -> bloc RLE de 4 octets
+        rleBlockBytes = 4u;
+        mip0Bytes = static_cast<std::size_t>(width) * height * 2u;
+        fullChainBytes = computeUncompressedMipChainBytes(width, height, hasMips, 2u) + 4u;
+    } else if (isRgba8888) {
+        rleBlockBytes = 4u;
+        mip0Bytes = static_cast<std::size_t>(width) * height * 4u;
+        fullChainBytes = computeUncompressedMipChainBytes(width, height, hasMips, 4u) + 4u;
+    } else {
+        rleBlockBytes = (isDxt3 || isDxt5) ? 16u : 8u;
+        const std::size_t mip0Blocks =
+            std::max<std::size_t>(1u, (width + 3u) / 4u) *
+            std::max<std::size_t>(1u, (height + 3u) / 4u);
+        mip0Bytes = mip0Blocks * rleBlockBytes;
+        fullChainBytes = computeMipChainBytes(width, height, hasMips, rleBlockBytes);
+    }
 
-    std::vector<uint8_t> dxtData;
+    std::vector<uint8_t> decodedBuf;
     const uint8_t* mip0Ptr = nullptr;
     if (rleMarker == 0u) {
         if (payload.size() < mip0Bytes) {
@@ -538,16 +584,16 @@ bool MobileTexDb::loadTextureRgba(const std::string& nameLower, RwRgbaTexture& o
         }
         mip0Ptr = payload.data();
     } else {
-        dxtData = decompressTexDbBlockRle(
+        decodedBuf = decompressTexDbBlockRle(
             payload.data(),
             payload.size(),
             static_cast<uint8_t>(rleMarker & 0xFFu),
-            blockBytes,
+            rleBlockBytes,
             std::max(fullChainBytes, mip0Bytes));
-        if (dxtData.size() < mip0Bytes) {
+        if (decodedBuf.size() < mip0Bytes) {
             return false;
         }
-        mip0Ptr = dxtData.data();
+        mip0Ptr = decodedBuf.data();
     }
 
     outTexture.name = rec.name;
@@ -562,9 +608,15 @@ bool MobileTexDb::loadTextureRgba(const std::string& nameLower, RwRgbaTexture& o
     } else if (isDxt3) {
         outTexture.hasAlpha = true;
         decodeDxt3ToRgba(mip0Ptr, width, height, outTexture.rgba);
-    } else {
+    } else if (isDxt5) {
         outTexture.hasAlpha = true;
         decodeDxt5ToRgba(mip0Ptr, width, height, outTexture.rgba);
+    } else if (isRgb565) {
+        outTexture.hasAlpha = false;
+        decodeRgb565ToRgba(mip0Ptr, width, height, outTexture.rgba);
+    } else {
+        outTexture.hasAlpha = true;
+        outTexture.rgba.assign(mip0Ptr, mip0Ptr + mip0Bytes);
     }
     return !outTexture.rgba.empty();
 }

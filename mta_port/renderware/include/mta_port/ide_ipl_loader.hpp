@@ -46,7 +46,7 @@ public:
     const RwModelDef* findModelDef(int32_t id) const;
     const RwModelDef* findModelDefByName(const std::string& modelNameLower) const;
 
-    // Requête spatiale triée par distance croissante (filtre les intérieurs != interiorFilter)
+    // Requête spatiale triée par priorité/distance (filtre intérieurs, TOBJ jour/nuit, drawDistance)
     std::vector<const RwMapInstance*> queryInstancesNear(
         float x,
         float y,
@@ -54,7 +54,8 @@ public:
         float radius,
         std::size_t maxResults = 256,
         int32_t interiorFilter = 0,
-        bool skipLodProxies = true) const;
+        bool skipLodProxies = true,
+        int gameHour = 12) const;
 
     std::size_t modelDefCount() const noexcept { return m_modelsById.size(); }
     std::size_t instanceCount() const noexcept { return m_instances.size(); }

@@ -11,8 +11,8 @@ namespace mta_port::rw {
 
 namespace {
 
-constexpr std::size_t kMaxCachedMeshes = 384u;
-constexpr std::size_t kMaxCachedTextures = 512u;
+constexpr std::size_t kMaxCachedMeshes = 768u;
+constexpr std::size_t kMaxCachedTextures = 1024u;
 
 std::string escapeJson(const std::string& s) {
     std::string out;
