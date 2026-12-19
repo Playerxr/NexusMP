@@ -72,6 +72,9 @@ public:
     void SetNetOptions(const SNetOptions& options) override;
     void GenerateRandomData(void* pOutData, uint uiLength) override;
     bool ValidateHttpCacheFileName(const char* szFilename) override;
+    bool DeobfuscateScript(const char* cpInBuffer, uint uiInSize,
+                           const char** pcpOutBuffer, uint* puiOutSize,
+                           const char* szScriptName) override;
     bool IsValidSocket(const NetServerPlayerID& playerID) override;
     void SetMinClientRequirement(const char* szVersion) override;
 

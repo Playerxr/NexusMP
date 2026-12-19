@@ -380,6 +380,24 @@ bool OpenMtaServerNet::ValidateHttpCacheFileName(const char* szFilename) {
     return szFilename != nullptr && szFilename[0] != '\0';
 }
 
+bool OpenMtaServerNet::DeobfuscateScript(const char* cpInBuffer, uint uiInSize,
+                                         const char** pcpOutBuffer, uint* puiOutSize,
+                                         const char* /*szScriptName*/) {
+    if (!cpInBuffer || !pcpOutBuffer || !puiOutSize) {
+        return false;
+    }
+    // Rejette les scripts compilés/obfusqués propriétaires (signature Lua bytecode 0x1B 'L' 'u' 'a'),
+    // laisse passer les scripts sources Lua en clair vers la VM Lua 5.1 officielle de deathmatch.so.
+    if (uiInSize >= 4 &&
+        static_cast<unsigned char>(cpInBuffer[0]) == 0x1Bu &&
+        cpInBuffer[1] == 'L' && cpInBuffer[2] == 'u' && cpInBuffer[3] == 'a') {
+        return false;
+    }
+    *pcpOutBuffer = cpInBuffer;
+    *puiOutSize = uiInSize;
+    return true;
+}
+
 bool OpenMtaServerNet::IsValidSocket(const NetServerPlayerID& playerID) {
     std::lock_guard<std::mutex> lock(m_mutex);
     return m_clientVersions.find(playerID) != m_clientVersions.end();
