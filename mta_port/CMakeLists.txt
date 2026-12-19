@@ -47,6 +47,10 @@ if(UNIX AND NOT ANDROID)
     target_link_libraries(mta_lua51 PUBLIC m dl)
 elseif(ANDROID)
     target_link_libraries(mta_lua51 PUBLIC m)
+    # Lua 5.1.5 stocke les octets TString juste après `union TString` (`(ts) + 1`),
+    # ce qui fait calculer __builtin_object_size(..., 1) == 0 par Clang NDK _FORTIFY_SOURCE=2
+    # et déclenche `FORTIFY: strchr: prevented read past end of buffer` dans lgc.c sur Android 15.
+    target_compile_options(mta_lua51 PRIVATE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
 endif()
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(mta_lua51 PRIVATE -w)

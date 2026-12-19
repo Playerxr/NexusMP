@@ -19,6 +19,9 @@ add_library(lua54 STATIC ${LUA54_SOURCES})
 target_include_directories(lua54 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lua54")
 if(UNIX AND NOT ANDROID)
     target_link_libraries(lua54 PUBLIC m dl)
+elseif(ANDROID)
+    # Évite le faux positif Bionic FORTIFY sur le stockage interne TString de Lua sous Android NDK 27
+    target_compile_options(lua54 PRIVATE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
 endif()
 
 # 2. [A] CORE ENGINE (C++20 Platform-Independent)
