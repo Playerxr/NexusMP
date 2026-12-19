@@ -1,5 +1,6 @@
 #include "nexus/scripting/resource_manager.hpp"
 #include "nexus/config/json.hpp"
+#include "nexus/config/xml_lite.hpp"
 #include "nexus/core/logger.hpp"
 #include "nexus/core/sha256.hpp"
 
@@ -36,28 +37,64 @@ std::string ResourceManager::computeResourceDigest(const ResourceManifest& manif
 
 core::Status ResourceManager::discoverResource(const std::string& resourceName) {
     const std::string dir = resourcesDir_ + "/" + resourceName;
-    const std::string manifestPath = dir + "/resource.json";
-    auto parsed = config::JsonValue::parseFile(manifestPath);
-    if (!parsed.ok) {
-        return core::Status::failure("Failed to read manifest '" + manifestPath + "': " + parsed.error);
-    }
+    const std::string metaXmlPath = dir + "/meta.xml";
+    const std::string jsonPath = dir + "/resource.json";
 
-    const auto& root = parsed.value;
     ResourceManifest m{};
-    m.name = root.get("name").asStringOr(resourceName);
-    m.version = root.get("version").asStringOr("1.0.0");
-    m.description = root.get("description").asStringOr("");
+    m.name = resourceName;
     m.directoryPath = dir;
 
-    for (const auto& d : root.get("dependencies").asArray()) {
-        m.dependencies.push_back(d.asString());
+    std::ifstream xmlCheck(metaXmlPath);
+    if (xmlCheck.good()) {
+        xmlCheck.close();
+        auto xmlRes = config::XmlNode::parseFile(metaXmlPath);
+        if (!xmlRes.ok) {
+            return core::Status::failure("Failed to parse meta.xml '" + metaXmlPath + "': " + xmlRes.error);
+        }
+        const auto& root = xmlRes.value;
+        if (root.tag != "meta") {
+            return core::Status::failure("Invalid root tag in meta.xml (expected <meta>)");
+        }
+        m.loadedFromMetaXml = true;
+        for (const auto* info : root.findChildren("info")) {
+            m.version = info->attr("version", m.version);
+            m.description = info->attr("description", info->attr("name", m.description));
+        }
+        for (const auto* inc : root.findChildren("include")) {
+            const std::string dep = inc->attr("resource");
+            if (!dep.empty()) m.dependencies.push_back(dep);
+        }
+        for (const auto* sc : root.findChildren("script")) {
+            const std::string src = sc->attr("src");
+            const std::string type = sc->attr("type", "server");
+            if (src.empty()) continue;
+            if (type == "server" || type == "shared") {
+                m.serverScripts.push_back(src);
+            }
+            if (type == "client" || type == "shared") {
+                m.clientScripts.push_back(src);
+            }
+        }
+    } else {
+        auto parsed = config::JsonValue::parseFile(jsonPath);
+        if (!parsed.ok) {
+            return core::Status::failure("No meta.xml or valid resource.json found in '" + dir + "': " + parsed.error);
+        }
+        const auto& root = parsed.value;
+        m.name = root.get("name").asStringOr(resourceName);
+        m.version = root.get("version").asStringOr("1.0.0");
+        m.description = root.get("description").asStringOr("");
+        for (const auto& d : root.get("dependencies").asArray()) {
+            m.dependencies.push_back(d.asString());
+        }
+        for (const auto& s : root.get("server_scripts").asArray()) {
+            m.serverScripts.push_back(s.asString());
+        }
+        for (const auto& c : root.get("client_scripts").asArray()) {
+            m.clientScripts.push_back(c.asString());
+        }
     }
-    for (const auto& s : root.get("server_scripts").asArray()) {
-        m.serverScripts.push_back(s.asString());
-    }
-    for (const auto& c : root.get("client_scripts").asArray()) {
-        m.clientScripts.push_back(c.asString());
-    }
+
     m.computedSha256 = computeResourceDigest(m);
 
     ManagedResource& slot = resources_[m.name];
@@ -110,7 +147,6 @@ core::Status ResourceManager::startResource(const std::string& resourceName) {
         return core::Status::success();
     }
 
-    // Start dependencies first
     for (const auto& dep : res.manifest.dependencies) {
         if (getResourceState(dep) != ResourceState::Running) {
             auto depStatus = startResource(dep);
@@ -122,7 +158,8 @@ core::Status ResourceManager::startResource(const std::string& resourceName) {
         }
     }
 
-    auto vm = std::make_unique<ScriptRuntime>(resourceName, isServerSide_, world_, permissions_, eventBus_);
+    auto vm = std::make_unique<ScriptRuntime>(
+        resourceName, isServerSide_, world_, permissions_, eventBus_, chatSink_, remoteEventSink_);
     const auto& scriptList = isServerSide_ ? res.manifest.serverScripts : res.manifest.clientScripts;
 
     for (const auto& relPath : scriptList) {
@@ -141,6 +178,14 @@ core::Status ResourceManager::startResource(const std::string& resourceName) {
 
     res.runtime = std::move(vm);
     res.state = ResourceState::Running;
+
+    // Emit MTA-standard onResourceStart event so scripts can spawn markers/vehicles cleanly
+    core::EventPayload startEv{};
+    startEv.name = "onResourceStart";
+    startEv.sourceEntity = world_.rootId();
+    startEv.args["detail"] = resourceName;
+    eventBus_.emit(startEv);
+
     return core::Status::success();
 }
 
@@ -149,7 +194,7 @@ core::Status ResourceManager::stopResource(const std::string& resourceName) {
     if (it == resources_.end()) {
         return core::Status::failure("Unknown resource: " + resourceName);
     }
-    it->second.runtime.reset(); // destructor automatically unregisters all EventBus hooks
+    it->second.runtime.reset();
     it->second.state = ResourceState::Loaded;
     return core::Status::success();
 }
@@ -179,6 +224,24 @@ ResourceState ResourceManager::getResourceState(const std::string& resourceName)
 std::string ResourceManager::getResourceHash(const std::string& resourceName) const {
     const auto it = resources_.find(resourceName);
     return (it != resources_.end()) ? it->second.manifest.computedSha256 : std::string{};
+}
+
+bool ResourceManager::executeCommand(core::EntityId playerId, const std::string& commandLine) {
+    std::string trimmed = commandLine;
+    while (!trimmed.empty() && (trimmed.front() == '/' || trimmed.front() == ' ')) {
+        trimmed.erase(trimmed.begin());
+    }
+    if (trimmed.empty()) return false;
+
+    const auto spacePos = trimmed.find(' ');
+    const std::string cmd = (spacePos == std::string::npos) ? trimmed : trimmed.substr(0, spacePos);
+    const std::string args = (spacePos == std::string::npos) ? "" : trimmed.substr(spacePos + 1);
+
+    core::EventPayload ev{};
+    ev.name = "cmd:" + cmd;
+    ev.sourceEntity = playerId;
+    ev.args["args"] = args;
+    return eventBus_.emit(ev);
 }
 
 core::Result<ScriptCallResult> ResourceManager::dispatchServerFunction(

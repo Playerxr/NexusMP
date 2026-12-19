@@ -18,6 +18,9 @@ android/app/.cxx/
 *.apk
 *.aab
 *.tar.gz
+*.zip
+files/
+files.zip
 .DS_Store
 
 # Security: NEVER commit private keys, keystores, certificates, or credentials

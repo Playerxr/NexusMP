@@ -1,5 +1,7 @@
+#include "nexus/config/acl_loader.hpp"
 #include "nexus/config/json.hpp"
 #include "nexus/config/server_profile.hpp"
+#include "nexus/config/xml_lite.hpp"
 #include "nexus/core/bitstream.hpp"
 #include "nexus/core/element_tree.hpp"
 #include "nexus/core/event_bus.hpp"
@@ -8,6 +10,8 @@
 #include "nexus/core/permissions.hpp"
 #include "nexus/core/sha256.hpp"
 #include "nexus/net/game_client.hpp"
+#include "nexus/render/gltf_loader.hpp"
+#include "nexus/render/math3d.hpp"
 #include "nexus/scripting/resource_manager.hpp"
 #include "nexus/scripting/script_runtime.hpp"
 #include "nexus/server/dedicated_server.hpp"
@@ -15,6 +19,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -332,31 +337,152 @@ void testEndToEndMultiplayerAndDynamicProfiles() {
     serverMetro.shutdown();
 }
 
+void testRenderMathAndGltfLoader() {
+    using namespace nexus::render;
+
+    const auto cyan = ColorRGBA::fromHex("#00E5FF");
+    NEXUS_ASSERT(std::abs(cyan.r) < 1e-3f && std::abs(cyan.b - 1.0f) < 1e-3f && std::abs(cyan.a - 1.0f) < 1e-3f);
+    const auto proj = Mat4::perspective(1.0472f, 16.0f / 9.0f, 0.25f, 150.0f);
+    NEXUS_ASSERT(proj.m[11] == -1.0f && proj.m[0] > 0.0f && proj.m[5] > 0.0f);
+
+    // Build a minimal valid glTF 2.0 binary (.glb) triangle in memory and parse it
+    const float positions[9] = {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+    const float normals[9]   = {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f};
+    const std::uint16_t indices[3] = {0, 1, 2};
+
+    std::vector<std::uint8_t> binBuf(36 + 36 + 8, 0); // 4-byte padded
+    std::memcpy(binBuf.data(), positions, 36);
+    std::memcpy(binBuf.data() + 36, normals, 36);
+    std::memcpy(binBuf.data() + 72, indices, 6);
+
+    std::string jsonStr = R"({
+      "asset":{"version":"2.0"},
+      "bufferViews":[
+        {"buffer":0,"byteOffset":0,"byteLength":36},
+        {"buffer":0,"byteOffset":36,"byteLength":36},
+        {"buffer":0,"byteOffset":72,"byteLength":6}
+      ],
+      "accessors":[
+        {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
+        {"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"},
+        {"bufferView":2,"componentType":5123,"count":3,"type":"SCALAR"}
+      ],
+      "meshes":[{"name":"tri_test","primitives":[{"attributes":{"POSITION":0,"NORMAL":1},"indices":2}]}]
+    })";
+    while (jsonStr.size() % 4 != 0) jsonStr.push_back(' ');
+
+    const std::uint32_t totalLen = static_cast<std::uint32_t>(12 + 8 + jsonStr.size() + 8 + binBuf.size());
+    nexus::core::BitStream glb;
+    glb.writeU32(0x46546C67U); // "glTF"
+    glb.writeU32(2U);
+    glb.writeU32(totalLen);
+    glb.writeU32(static_cast<std::uint32_t>(jsonStr.size()));
+    glb.writeU32(0x4E4F534AU); // "JSON"
+    for (char c : jsonStr) glb.writeU8(static_cast<std::uint8_t>(c));
+    glb.writeU32(static_cast<std::uint32_t>(binBuf.size()));
+    glb.writeU32(0x004E4942U); // "BIN\0"
+    for (std::uint8_t b : binBuf) glb.writeU8(b);
+
+    auto loaded = GltfLoader::loadGlbFromMemory(glb.data().data(), glb.size());
+    NEXUS_ASSERT(loaded.ok);
+    NEXUS_ASSERT(loaded.value.name == "tri_test");
+    NEXUS_ASSERT(loaded.value.vertices.size() == 3);
+    NEXUS_ASSERT(loaded.value.indices.size() == 3 && loaded.value.indices[2] == 2);
+    NEXUS_ASSERT(std::abs(loaded.value.vertices[1].px - 1.0f) < 1e-4f);
+
+    // Corrupted magic must fail cleanly
+    std::vector<std::uint8_t> bad = glb.data();
+    bad[0] = 0xFF;
+    NEXUS_ASSERT(!GltfLoader::loadGlbFromMemory(bad.data(), bad.size()).ok);
+}
+
+void testMtaXmlAclAndLuaCompat() {
+    using namespace nexus;
+
+    // 1. Validate MTA meta.xml, acl.xml, and mtaserver.conf XML parsing
+    auto metaXml = config::XmlNode::parseFile("resources/freeroam_rp/meta.xml");
+    NEXUS_ASSERT(metaXml.ok && metaXml.value.tag == "meta");
+    auto confXml = config::XmlNode::parseFile("mtaserver.conf");
+    NEXUS_ASSERT(confXml.ok && confXml.value.tag == "config");
+
+    core::PermissionEngine aclPerms;
+    NEXUS_ASSERT(config::AclLoader::mergeFromXmlFile("acl.xml", aclPerms).ok);
+    NEXUS_ASSERT(aclPerms.roleHasPermission("admin", "command.start"));
+    NEXUS_ASSERT(aclPerms.roleHasPermission("police", "police.cuff"));
+    NEXUS_ASSERT(!aclPerms.roleHasPermission("civilian", "command.start"));
+    NEXUS_ASSERT(aclPerms.roleHasPermission("civilian", "command.veh"));
+
+    // 2. Boot DedicatedServer with freeroam_rp (loaded via meta.xml) and test MTA Lua APIs over UDP
+    server::DedicatedServer srv;
+    NEXUS_ASSERT(srv.boot("profiles/vice_miami_rp.json", "resources", 0).ok);
+
+    // freeroam_rp onResourceStart must have created the glowing 3D Marker
+    bool markerFound = false;
+    for (const auto& e : srv.world().snapshotAll()) {
+        if (e.type == core::EntityType::Marker) markerFound = true;
+    }
+    NEXUS_ASSERT(markerFound);
+
+    client::GameClient cli;
+    cli.setResourcesRoot("resources");
+    NEXUS_ASSERT(cli.connectToServer("127.0.0.1", srv.boundPort(), "MtaTester", "admin").ok);
+    pump(srv, cli);
+    NEXUS_ASSERT(cli.isConnected());
+    // Welcome message from Lua outputChatBox on onPlayerJoin
+    NEXUS_ASSERT(!cli.chatLog().empty());
+
+    // Execute /veh police -> Lua addCommandHandler -> createVehicle synced to client!
+    const std::size_t beforeCount = srv.world().size();
+    cli.sendChatOrCommand("/veh police");
+    pump(srv, cli);
+    NEXUS_ASSERT(srv.world().size() == beforeCount + 1);
+
+    // Execute /tp 15 20 -> Lua setElementPosition updates authoritative position!
+    cli.sendChatOrCommand("/tp 15 20");
+    pump(srv, cli);
+    const auto* me = srv.world().find(cli.localPlayerId());
+    NEXUS_ASSERT(me != nullptr && std::abs(me->position.x - 15.0f) < 0.2f && std::abs(me->position.y - 20.0f) < 0.2f);
+
+    // Trigger remote Lua event via triggerServerEvent("onClientRequestSpawnVeh", "gt")
+    cli.triggerServerEvent("onClientRequestSpawnVeh", "gt");
+    pump(srv, cli);
+    NEXUS_ASSERT(srv.world().size() == beforeCount + 2);
+
+    cli.disconnect();
+    srv.shutdown();
+}
+
 } // namespace
 
 int main() {
     nexus::core::Logger::setMinLevel(nexus::core::LogLevel::Warn);
 
-    std::cout << "[TEST] 1/7 Crypto SHA-256 & Safe BitStream...\n";
+    std::cout << "[TEST] 1/9 Crypto SHA-256 & Safe BitStream...\n";
     testCryptoAndBitStream();
 
-    std::cout << "[TEST] 2/7 ElementTree & EventBus Security...\n";
+    std::cout << "[TEST] 2/9 ElementTree & EventBus Security...\n";
     testElementTreeAndEvents();
 
-    std::cout << "[TEST] 3/7 PermissionEngine RBAC...\n";
+    std::cout << "[TEST] 3/9 PermissionEngine RBAC...\n";
     testPermissionsRbac();
 
-    std::cout << "[TEST] 4/7 ServerProfile Validator & Cycle Detection...\n";
+    std::cout << "[TEST] 4/9 ServerProfile Validator & Cycle Detection...\n";
     testProfileValidationAndSecurity();
 
-    std::cout << "[TEST] 5/7 Lua 5.4 Sandbox, CPU Quota & ResourceManager...\n";
+    std::cout << "[TEST] 5/9 Lua 5.4 Sandbox, CPU Quota & ResourceManager...\n";
     testLuaSandboxAndResourceManager();
 
-    std::cout << "[TEST] 6/7 RadialMenuEngine Polar Touch & Submenus...\n";
+    std::cout << "[TEST] 6/9 RadialMenuEngine Polar Touch & Submenus...\n";
     testRadialMenuTouchAndSubmenus();
 
-    std::cout << "[TEST] 7/7 End-to-End UDP Multiplayer, Anti-Cheat & Dynamic Profile Swap...\n";
+    std::cout << "[TEST] 7/9 End-to-End UDP Multiplayer, Anti-Cheat & Dynamic Profile Swap...\n";
     testEndToEndMultiplayerAndDynamicProfiles();
+
+    std::cout << "[TEST] 8/9 3D Render Math & glTF 2.0 Binary (.glb) Loader...\n";
+    testRenderMathAndGltfLoader();
+
+    std::cout << "[TEST] 9/9 MTA-Blue XML (meta.xml / acl.xml) & Lua API Compat...\n";
+    testMtaXmlAclAndLuaCompat();
 
     std::cout << "\n======================================================\n";
     std::cout << " RESULTS: " << gPassed << " assertions passed, " << gFailed << " failed.\n";

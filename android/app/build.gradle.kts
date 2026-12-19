@@ -15,6 +15,17 @@ val hasReleaseSigning: Boolean =
     !releaseKeyPassword.isNullOrBlank() &&
     file(releaseKeystorePath).exists()
 
+val generatedNexusAssetsDir = layout.buildDirectory.dir("generated/nexusAssets")
+
+val syncNexusServerAssets by tasks.registering(Copy::class) {
+    val repoRoot = rootProject.projectDir.parentFile
+    into(generatedNexusAssetsDir.map { it.dir("nexus_data") })
+    from(File(repoRoot, "profiles")) { into("profiles") }
+    from(File(repoRoot, "resources")) { into("resources") }
+    from(File(repoRoot, "acl.xml"))
+    from(File(repoRoot, "mtaserver.conf"))
+}
+
 android {
     namespace = "com.nexusmp.client"
     compileSdk = 35
@@ -24,8 +35,8 @@ android {
         applicationId = "com.nexusmp.client"
         minSdk = 26
         targetSdk = 35
-        versionCode = (System.getenv("NEXUS_VERSION_CODE")?.toIntOrNull()) ?: 1
-        versionName = System.getenv("NEXUS_VERSION_NAME") ?: "0.1.0-dev"
+        versionCode = (System.getenv("NEXUS_VERSION_CODE")?.toIntOrNull()) ?: 2
+        versionName = System.getenv("NEXUS_VERSION_NAME") ?: "0.2.0-dev"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
@@ -36,6 +47,12 @@ android {
                 cppFlags += listOf("-std=c++20", "-Wall", "-Wextra")
                 arguments += listOf("-DANDROID_STL=c++_shared")
             }
+        }
+    }
+
+    sourceSets {
+        getByName("main") {
+            assets.srcDir(syncNexusServerAssets)
         }
     }
 
@@ -82,6 +99,10 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+}
+
+tasks.named("preBuild") {
+    dependsOn(syncNexusServerAssets)
 }
 
 dependencies {

@@ -66,6 +66,12 @@
       "inherits": ["resident"],
       "allow": ["police.*"],
       "deny": []
+    },
+    {
+      "name": "admin",
+      "inherits": ["marshal"],
+      "allow": ["*"],
+      "deny": []
     }
   ],
   "actions": [
@@ -164,6 +170,7 @@
   "commands": {},
   "allowed_resources": [
     { "name": "core_vehicles", "version": "1.0.0", "required": true },
-    { "name": "core_roleplay", "version": "1.0.0", "required": true }
+    { "name": "core_roleplay", "version": "1.0.0", "required": true },
+    { "name": "freeroam_rp", "version": "1.0.0", "required": true }
   ]
 }

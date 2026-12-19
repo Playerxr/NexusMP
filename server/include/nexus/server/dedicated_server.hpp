@@ -66,8 +66,12 @@ private:
     void handleClientHello(const net::UdpEndpoint& sender, core::BitStream& bs);
     void handlePlayerPureSync(const net::UdpEndpoint& sender, std::uint32_t seq, core::BitStream& bs);
     void handleActionRequest(const net::UdpEndpoint& sender, core::BitStream& bs);
+    void handleChatMessage(const net::UdpEndpoint& sender, core::BitStream& bs);
+    void handleCustomLuaEvent(const net::UdpEndpoint& sender, core::BitStream& bs);
     void handleDisconnect(const net::UdpEndpoint& sender);
 
+    void sendChatTo(core::EntityId targetOrRoot, const std::string& text, std::uint8_t r, std::uint8_t g, std::uint8_t b);
+    void sendClientEventTo(const std::string& eventName, core::EntityId src, core::EntityId targetOrRoot, const std::string& arg);
     void broadcastWorldSnapshot();
     void broadcastBytes(const std::vector<std::uint8_t>& packet, const std::string& excludeEndpointKey = "");
 

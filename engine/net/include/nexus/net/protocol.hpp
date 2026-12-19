@@ -26,7 +26,9 @@ enum class PacketType : std::uint8_t {
     EntityStateDelta  = 5,
     ActionRequest     = 6,
     ActionResult      = 7,
-    Disconnect        = 8
+    Disconnect        = 8,
+    ChatMessage       = 9,
+    CustomLuaEvent    = 10
 };
 
 struct PacketHeader {
@@ -251,6 +253,51 @@ struct ActionResultPacket {
                bs.readString(out.actionId) &&
                bs.readString(out.message) &&
                bs.readString(out.visualFeedback);
+    }
+};
+
+struct ChatMessagePacket {
+    std::string text{};
+    std::uint8_t r{240};
+    std::uint8_t g{244};
+    std::uint8_t b{248};
+
+    std::vector<std::uint8_t> encode(std::uint32_t seq) const {
+        core::BitStream bs;
+        PacketHeader{kProtocolMagic, kProtocolVersion, PacketType::ChatMessage, NetChannel::ReliableOrdered, seq}.write(bs);
+        bs.writeString(text);
+        bs.writeU8(r);
+        bs.writeU8(g);
+        bs.writeU8(b);
+        return bs.data();
+    }
+
+    static bool decodePayload(core::BitStream& bs, ChatMessagePacket& out) {
+        return bs.readString(out.text) && bs.readU8(out.r) && bs.readU8(out.g) && bs.readU8(out.b);
+    }
+};
+
+struct CustomLuaEventPacket {
+    std::string eventName{};
+    core::EntityId sourceEntity{core::kInvalidEntityId};
+    core::EntityId targetEntity{core::kInvalidEntityId};
+    std::string arg{};
+
+    std::vector<std::uint8_t> encode(std::uint32_t seq) const {
+        core::BitStream bs;
+        PacketHeader{kProtocolMagic, kProtocolVersion, PacketType::CustomLuaEvent, NetChannel::ReliableOrdered, seq}.write(bs);
+        bs.writeString(eventName);
+        bs.writeU64(sourceEntity);
+        bs.writeU64(targetEntity);
+        bs.writeString(arg);
+        return bs.data();
+    }
+
+    static bool decodePayload(core::BitStream& bs, CustomLuaEventPacket& out) {
+        return bs.readString(out.eventName) &&
+               bs.readU64(out.sourceEntity) &&
+               bs.readU64(out.targetEntity) &&
+               bs.readString(out.arg);
     }
 };
 

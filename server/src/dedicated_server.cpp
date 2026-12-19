@@ -1,14 +1,25 @@
 #include "nexus/server/dedicated_server.hpp"
+#include "nexus/config/acl_loader.hpp"
 #include "nexus/core/logger.hpp"
 #include "nexus/core/sha256.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 
 namespace nexus::server {
 
 DedicatedServer::DedicatedServer()
-    : resourceManager_(true, world_, permissions_, eventBus_) {}
+    : resourceManager_(true, world_, permissions_, eventBus_) {
+    resourceManager_.setChatOutputSink(
+        [this](core::EntityId targetOrRoot, const std::string& text, std::uint8_t r, std::uint8_t g, std::uint8_t b) {
+            sendChatTo(targetOrRoot, text, r, g, b);
+        });
+    resourceManager_.setRemoteEventSink(
+        [this](const std::string& evName, core::EntityId src, core::EntityId targetOrRoot, const std::string& arg) {
+            sendClientEventTo(evName, src, targetOrRoot, arg);
+        });
+}
 
 core::Status DedicatedServer::boot(
     const std::string& profilePath,
@@ -24,6 +35,23 @@ core::Status DedicatedServer::boot(
     profile_ = std::move(profRes.value);
     profileSha256_ = core::Sha256::hashHex(profile_.rawJson);
     profile_.applyToCore(permissions_, interactions_);
+
+    // Optionally load MTA-style acl.xml if present beside resources directory (merges ACL groups/rights)
+    std::string aclCandidate = "acl.xml";
+    const auto slashPos = resourcesDir.find_last_of("/\\");
+    if (slashPos != std::string::npos) {
+        aclCandidate = resourcesDir.substr(0, slashPos) + "/acl.xml";
+    }
+    std::ifstream aclCheck(aclCandidate);
+    if (aclCheck.good()) {
+        aclCheck.close();
+        auto aclSt = config::AclLoader::mergeFromXmlFile(aclCandidate, permissions_);
+        if (!aclSt.ok) {
+            core::Logger::warn("Server", "Optional acl.xml ignored: " + aclSt.error);
+        } else {
+            core::Logger::info("Server", "Loaded MTA ACL rules from " + aclCandidate);
+        }
+    }
 
     resourceManager_.setRootDirectory(resourcesDir);
     auto resStatus = resourceManager_.startForProfile(profile_, false);
@@ -92,6 +120,12 @@ void DedicatedServer::handleDatagram(const net::UdpDatagram& dgram) {
             break;
         case net::PacketType::ActionRequest:
             handleActionRequest(dgram.sender, bs);
+            break;
+        case net::PacketType::ChatMessage:
+            handleChatMessage(dgram.sender, bs);
+            break;
+        case net::PacketType::CustomLuaEvent:
+            handleCustomLuaEvent(dgram.sender, bs);
             break;
         case net::PacketType::Disconnect:
             handleDisconnect(dgram.sender);
@@ -260,6 +294,73 @@ void DedicatedServer::handleActionRequest(const net::UdpEndpoint& sender, core::
     if (resPkt.success) {
         // Broadcast updated authoritative world state
         broadcastWorldSnapshot();
+    }
+}
+
+void DedicatedServer::handleChatMessage(const net::UdpEndpoint& sender, core::BitStream& bs) {
+    const auto it = sessions_.find(sender.toKey());
+    if (it == sessions_.end()) return;
+    const ClientSession& sess = it->second;
+
+    net::ChatMessagePacket pkt{};
+    if (!net::ChatMessagePacket::decodePayload(bs, pkt) || pkt.text.empty()) return;
+
+    if (pkt.text.front() == '/') {
+        // MTA-style slash command execution (/veh, /tp, /help, /money, /pos, ...)
+        resourceManager_.executeCommand(sess.playerEntityId, pkt.text);
+        broadcastWorldSnapshot();
+    } else {
+        // Broadcast player chat line to everyone
+        sendChatTo(world_.rootId(), sess.playerName + ": " + pkt.text, 245, 248, 252);
+    }
+}
+
+void DedicatedServer::handleCustomLuaEvent(const net::UdpEndpoint& sender, core::BitStream& bs) {
+    const auto it = sessions_.find(sender.toKey());
+    if (it == sessions_.end()) return;
+    const ClientSession& sess = it->second;
+
+    net::CustomLuaEventPacket pkt{};
+    if (!net::CustomLuaEventPacket::decodePayload(bs, pkt)) return;
+
+    core::EventPayload ev{};
+    ev.name = pkt.eventName;
+    ev.sourceEntity = sess.playerEntityId; // authoritative player identity (never trust spoofed source!)
+    ev.targetEntity = pkt.targetEntity;
+    ev.fromRemote = true;
+    ev.args["detail"] = pkt.arg;
+
+    if (eventBus_.emit(ev)) {
+        broadcastWorldSnapshot();
+    }
+}
+
+void DedicatedServer::sendChatTo(
+    core::EntityId targetOrRoot,
+    const std::string& text,
+    std::uint8_t r,
+    std::uint8_t g,
+    std::uint8_t b) {
+    net::ChatMessagePacket pkt{text, r, g, b};
+    for (auto& [key, sess] : sessions_) {
+        if (targetOrRoot == world_.rootId() || targetOrRoot == core::kInvalidEntityId ||
+            sess.playerEntityId == targetOrRoot) {
+            transport_.sendTo(sess.endpoint, pkt.encode(sess.txSequence++));
+        }
+    }
+}
+
+void DedicatedServer::sendClientEventTo(
+    const std::string& eventName,
+    core::EntityId src,
+    core::EntityId targetOrRoot,
+    const std::string& arg) {
+    net::CustomLuaEventPacket pkt{eventName, src, targetOrRoot, arg};
+    for (auto& [key, sess] : sessions_) {
+        if (targetOrRoot == world_.rootId() || targetOrRoot == core::kInvalidEntityId ||
+            sess.playerEntityId == targetOrRoot) {
+            transport_.sendTo(sess.endpoint, pkt.encode(sess.txSequence++));
+        }
     }
 }
 

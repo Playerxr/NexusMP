@@ -12,11 +12,19 @@
 #include "nexus/ui/ui_state.hpp"
 
 #include <cstdint>
+#include <deque>
 #include <optional>
 #include <string>
 #include <vector>
 
 namespace nexus::client {
+
+struct ChatLine {
+    std::string text{};
+    std::uint8_t r{240};
+    std::uint8_t g{244};
+    std::uint8_t b{248};
+};
 
 /**
  * Shared Native Client Runtime (compiled identically on Desktop Simulation & Android NDK ARM64).
@@ -58,7 +66,10 @@ public:
     std::vector<core::ContextualCandidate> scanNearbyInteractions() const;
 
     std::uint32_t sendActionRequest(const std::string& actionId, core::EntityId targetEntityId);
+    void sendChatOrCommand(const std::string& text);
+    void triggerServerEvent(const std::string& eventName, const std::string& arg = "");
 
+    const std::deque<ChatLine>& chatLog() const noexcept { return chatLog_; }
     std::optional<net::ActionResultPacket> popLastActionResult();
 
 private:
@@ -68,6 +79,8 @@ private:
     void handlePlayerPureSync(core::BitStream& bs);
     void handleEntityStateDelta(core::BitStream& bs);
     void handleActionResult(core::BitStream& bs);
+    void handleChatMessage(core::BitStream& bs);
+    void handleCustomLuaEvent(core::BitStream& bs);
 
     std::string resourcesDir_{"resources"};
     net::UdpTransport transport_{};
@@ -86,6 +99,7 @@ private:
     scripting::ResourceManager clientResources_;
     ui::RadialMenuEngine radialMenu_{};
     ui::UiStateController uiState_{};
+    std::deque<ChatLine> chatLog_{};
     std::optional<net::ActionResultPacket> lastActionResult_{};
 };
 

@@ -9,6 +9,15 @@ GameClient::GameClient()
     radialMenu_.setNetworkDispatcher([this](const ui::RadialDispatchRequest& req) {
         sendActionRequest(req.actionId, req.targetId);
     });
+    clientResources_.setChatOutputSink(
+        [this](core::EntityId /*target*/, const std::string& text, std::uint8_t r, std::uint8_t g, std::uint8_t b) {
+            if (chatLog_.size() >= 40) chatLog_.pop_front();
+            chatLog_.push_back(ChatLine{text, r, g, b});
+        });
+    clientResources_.setRemoteEventSink(
+        [this](const std::string& evName, core::EntityId /*src*/, core::EntityId /*dst*/, const std::string& arg) {
+            triggerServerEvent(evName, arg);
+        });
 }
 
 core::Status GameClient::connectToServer(
@@ -59,6 +68,7 @@ void GameClient::disconnect() {
     permissions_.clear();
     interactions_.clear();
     eventBus_.clear();
+    chatLog_.clear();
     lastActionResult_.reset();
 }
 
@@ -94,6 +104,12 @@ void GameClient::handleDatagram(const net::UdpDatagram& dgram) {
             break;
         case net::PacketType::ActionResult:
             handleActionResult(bs);
+            break;
+        case net::PacketType::ChatMessage:
+            handleChatMessage(bs);
+            break;
+        case net::PacketType::CustomLuaEvent:
+            handleCustomLuaEvent(bs);
             break;
         default:
             break;
@@ -185,6 +201,25 @@ void GameClient::handleActionResult(core::BitStream& bs) {
     lastActionResult_ = std::move(res);
 }
 
+void GameClient::handleChatMessage(core::BitStream& bs) {
+    net::ChatMessagePacket pkt{};
+    if (!net::ChatMessagePacket::decodePayload(bs, pkt)) return;
+    if (chatLog_.size() >= 40) chatLog_.pop_front();
+    chatLog_.push_back(ChatLine{std::move(pkt.text), pkt.r, pkt.g, pkt.b});
+}
+
+void GameClient::handleCustomLuaEvent(core::BitStream& bs) {
+    net::CustomLuaEventPacket pkt{};
+    if (!net::CustomLuaEventPacket::decodePayload(bs, pkt)) return;
+    core::EventPayload ev{};
+    ev.name = pkt.eventName;
+    ev.sourceEntity = pkt.sourceEntity;
+    ev.targetEntity = pkt.targetEntity;
+    ev.fromRemote = true;
+    ev.args["detail"] = pkt.arg;
+    eventBus_.emit(ev);
+}
+
 void GameClient::sendLocalMovement(const core::Vec3& newPos, const core::Vec3& forward, float dtSec) {
     if (!connected_ || localPlayerId_ == core::kInvalidEntityId) return;
 
@@ -215,6 +250,23 @@ std::uint32_t GameClient::sendActionRequest(const std::string& actionId, core::E
     req.targetEntityId = targetEntityId;
     transport_.sendTo(serverEndpoint_, req.encode(txSequence_++));
     return req.requestId;
+}
+
+void GameClient::sendChatOrCommand(const std::string& text) {
+    if (!connected_ || text.empty()) return;
+    net::ChatMessagePacket pkt{};
+    pkt.text = text;
+    transport_.sendTo(serverEndpoint_, pkt.encode(txSequence_++));
+}
+
+void GameClient::triggerServerEvent(const std::string& eventName, const std::string& arg) {
+    if (!connected_ || eventName.empty()) return;
+    net::CustomLuaEventPacket pkt{};
+    pkt.eventName = eventName;
+    pkt.sourceEntity = localPlayerId_;
+    pkt.targetEntity = world_.rootId();
+    pkt.arg = arg;
+    transport_.sendTo(serverEndpoint_, pkt.encode(txSequence_++));
 }
 
 std::optional<net::ActionResultPacket> GameClient::popLastActionResult() {

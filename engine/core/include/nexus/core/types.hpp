@@ -16,7 +16,8 @@ enum class EntityType : std::uint8_t {
     Vehicle  = 2,
     Building = 3,
     Object   = 4,
-    Zone     = 5
+    Zone     = 5,
+    Marker   = 6
 };
 
 inline const char* entityTypeToString(EntityType type) noexcept {
@@ -26,6 +27,7 @@ inline const char* entityTypeToString(EntityType type) noexcept {
         case EntityType::Building: return "building";
         case EntityType::Object:   return "object";
         case EntityType::Zone:     return "zone";
+        case EntityType::Marker:   return "marker";
         default:                   return "unknown";
     }
 }
@@ -36,6 +38,7 @@ inline EntityType entityTypeFromString(const std::string& str) noexcept {
     if (str == "building") return EntityType::Building;
     if (str == "object")   return EntityType::Object;
     if (str == "zone")     return EntityType::Zone;
+    if (str == "marker")   return EntityType::Marker;
     return EntityType::Unknown;
 }
 

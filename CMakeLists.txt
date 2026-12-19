@@ -31,9 +31,11 @@ add_library(nexus_core STATIC
 )
 target_include_directories(nexus_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/engine/core/include")
 
-# 3. [E] CONFIGURATION & PROFILE ENGINE
+# 3. [E] CONFIGURATION & PROFILE ENGINE (JSON + MTA XML/ACL)
 add_library(nexus_config STATIC
     engine/config/src/json.cpp
+    engine/config/src/xml_lite.cpp
+    engine/config/src/acl_loader.cpp
     engine/config/src/server_profile.cpp
 )
 target_include_directories(nexus_config PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/engine/config/include")
@@ -53,6 +55,13 @@ add_library(nexus_ui STATIC
 )
 target_include_directories(nexus_ui PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/engine/ui/include")
 target_link_libraries(nexus_ui PUBLIC nexus_core nexus_config)
+
+# 5b. 3D RENDER MATH & GLTF 2.0 LOADER (Platform-Independent)
+add_library(nexus_render STATIC
+    engine/render/src/gltf_loader.cpp
+)
+target_include_directories(nexus_render PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/engine/render/include")
+target_link_libraries(nexus_render PUBLIC nexus_core nexus_config)
 
 # 6. NETWORK TRANSPORT & SHARED CLIENT RUNTIME
 add_library(nexus_net STATIC
@@ -82,6 +91,6 @@ if(NEXUS_BUILD_EXECUTABLES AND NOT ANDROID)
 
     enable_testing()
     add_executable(nexus_tests tests/test_suite.cpp)
-    target_link_libraries(nexus_tests PRIVATE nexus_server_lib nexus_net)
+    target_link_libraries(nexus_tests PRIVATE nexus_server_lib nexus_net nexus_render)
     add_test(NAME NexusEngineFullSuite COMMAND nexus_tests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 endif()

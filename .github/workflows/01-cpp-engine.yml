@@ -66,7 +66,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cmake --build build-engine --target lua54 nexus_core nexus_config nexus_scripting nexus_ui nexus_net nexus_client_sim nexus_tests -j"$(nproc)"
+          cmake --build build-engine --target lua54 nexus_core nexus_config nexus_scripting nexus_ui nexus_render nexus_net nexus_client_sim nexus_tests -j"$(nproc)"
 
       - name: "Exécuter les tests unitaires et la simulation bout-en-bout"
         shell: bash
@@ -82,7 +82,7 @@ jobs:
           mkdir -p dist/cpp-engine/lib dist/cpp-engine/bin dist/cpp-engine/include
           cp build-engine/liblua54.a build-engine/libnexus_*.a dist/cpp-engine/lib/
           cp build-engine/nexus_client_sim dist/cpp-engine/bin/
-          for mod in core config scripting ui net; do
+          for mod in core config scripting ui render net; do
             cp -r "engine/${mod}/include/nexus" dist/cpp-engine/include/
           done
           (cd dist/cpp-engine && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt)

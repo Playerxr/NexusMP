@@ -1,0 +1,45 @@
+<acl>
+    <group name="Everyone">
+        <acl name="Default" />
+    </group>
+    <group name="Civilian">
+        <acl name="Default" />
+    </group>
+    <group name="Police">
+        <acl name="Default" />
+        <acl name="PoliceACL" />
+    </group>
+    <group name="Admin">
+        <acl name="Default" />
+        <acl name="PoliceACL" />
+        <acl name="AdminACL" />
+    </group>
+
+    <acl name="Default">
+        <right name="vehicle.inspect" access="true" />
+        <right name="vehicle.enter" access="true" />
+        <right name="vehicle.drive" access="true" />
+        <right name="vehicle.door" access="true" />
+        <right name="vehicle.lock" access="true" />
+        <right name="player.greet" access="true" />
+        <right name="player.trade" access="true" />
+        <right name="building.enter" access="true" />
+        <right name="building.buy" access="true" />
+        <right name="self.emote" access="true" />
+        <right name="command.help" access="true" />
+        <right name="command.veh" access="true" />
+        <right name="command.tp" access="true" />
+        <right name="command.money" access="true" />
+        <right name="command.start" access="false" />
+        <right name="command.stop" access="false" />
+    </acl>
+
+    <acl name="PoliceACL">
+        <right name="police.*" access="true" />
+        <right name="command.cuff" access="true" />
+    </acl>
+
+    <acl name="AdminACL">
+        <right name="*" access="true" />
+    </acl>
+</acl>

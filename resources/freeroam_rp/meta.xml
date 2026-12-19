@@ -1,0 +1,7 @@
+<meta>
+    <info author="NEXUS-MTA" name="Freeroam Roleplay Gamemode" version="1.0.0" type="gamemode" />
+    <include resource="core_vehicles" />
+    <include resource="core_roleplay" />
+    <script src="server.lua" type="server" />
+    <script src="client.lua" type="client" />
+</meta>

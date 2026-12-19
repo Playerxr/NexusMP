@@ -84,6 +84,7 @@ jobs:
           STAGE="dist/server-stage/nexus-server-${{ steps.meta.outputs.version }}"
           mkdir -p "${STAGE}" dist/linux-server
           cp build-server/nexus_server "${STAGE}/"
+          cp acl.xml mtaserver.conf "${STAGE}/"
           cp -r profiles resources "${STAGE}/"
           cp README.md docs/PROFILE_SPEC.md "${STAGE}/"
           tar -czf "dist/linux-server/nexus-server-linux-x86_64-${{ steps.meta.outputs.version }}.tar.gz" \

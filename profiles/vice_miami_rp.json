@@ -76,6 +76,12 @@
       "deny": []
     },
     {
+      "name": "admin",
+      "inherits": ["police"],
+      "allow": ["*"],
+      "deny": []
+    },
+    {
       "name": "suspended_driver",
       "inherits": ["civilian"],
       "allow": [],
@@ -272,6 +278,7 @@
   },
   "allowed_resources": [
     { "name": "core_vehicles", "version": "1.0.0", "required": true },
-    { "name": "core_roleplay", "version": "1.0.0", "required": true }
+    { "name": "core_roleplay", "version": "1.0.0", "required": true },
+    { "name": "freeroam_rp", "version": "1.0.0", "required": true }
   ]
 }
