@@ -7,7 +7,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
@@ -15,6 +17,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -22,6 +25,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.nexusmp.client.bridge.MtaNativeBridge
 import com.nexusmp.client.bridge.NexusNativeBridge
 import com.nexusmp.client.ui.*
 import kotlinx.coroutines.delay
@@ -29,19 +33,22 @@ import org.json.JSONObject
 import java.io.File
 
 /**
- * NEXUS-MTA Android Client Host Activity:
- *  - Bottom layer: 60 FPS Hardware OpenGL ES 3.2 3D World Renderer (`Game3DSurface`)
- *  - Top layer: Profile-driven Dynamic HUD, MTA Chatbox (/cmd), Multi-Touch Joystick & Camera,
- *    Contextual 3D Interaction Button, Touch Radial Wheel, Inventory, RP Phone & Server Hub.
+ * Client Android MTA:SA (Reconstruction sur la véritable base upstream/mtasa-blue — GPLv3).
+ *
+ * - Zéro ville cubique / zéro rendu 3D fictif (nexus_gles_renderer & Game3DSurface supprimés).
+ * - Charge libmta_android_core.so (véritables modules upstream/mtasa-blue : Shared/sdk,
+ *   Shared/XML, vendor/lua 5.1, CZoneNames, OpenNetBitStream/CNet et contrat CGame).
+ * - Conserve les prototypes UI mobiles découplés (joystick, roue radiale, HUD, profils
+ *   multi-serveurs, téléphone, inventaire, chat) prêts à être branchés sur Client/mods/deathmatch.
  */
 class MainActivity : ComponentActivity() {
 
     private lateinit var sandboxDataDir: File
+    private lateinit var userGtaDataDir: File
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Fullscreen landscape immersive mode (Android 15 edge-to-edge compliant)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         WindowInsetsControllerCompat(window, window.decorView).apply {
             hide(WindowInsetsCompat.Type.systemBars())
@@ -49,12 +56,24 @@ class MainActivity : ComponentActivity() {
         }
 
         sandboxDataDir = AssetExtractor.ensureExtracted(this)
+        userGtaDataDir = File(getExternalFilesDir(null) ?: filesDir, "gtasa_user_data")
+
         val resourcesPath = File(sandboxDataDir, "resources").absolutePath
         NexusNativeBridge.nativeInit(resourcesPath)
 
+        val mtaDiagnosticsJson = runCatching {
+            MtaNativeBridge.nativeGetMtaPortDiagnosticsJson(userGtaDataDir.absolutePath)
+        }.getOrElse { err ->
+            "{\"error\":\"${err.message?.replace("\"", "'") ?: "JNI error"}\"}"
+        }
+
         setContent {
             MaterialTheme {
-                NexusMtaGameRoot(sandboxDataDir = sandboxDataDir)
+                MtaAndroidPortRoot(
+                    sandboxDataDir = sandboxDataDir,
+                    userGtaDataDir = userGtaDataDir,
+                    initialMtaDiagJson = mtaDiagnosticsJson
+                )
             }
         }
     }
@@ -66,23 +85,183 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun NexusMtaGameRoot(sandboxDataDir: File) {
+fun MtaAndroidPortRoot(
+    sandboxDataDir: File,
+    userGtaDataDir: File,
+    initialMtaDiagJson: String
+) {
+    var showUiPrototypeMode by remember { mutableStateOf(false) }
+    var mtaDiagJson by remember { mutableStateOf(initialMtaDiagJson) }
+
+    if (!showUiPrototypeMode) {
+        MtaPortDiagnosticScreen(
+            diagJson = mtaDiagJson,
+            userGtaDataPath = userGtaDataDir.absolutePath,
+            onRefresh = {
+                mtaDiagJson = runCatching {
+                    MtaNativeBridge.nativeGetMtaPortDiagnosticsJson(userGtaDataDir.absolutePath)
+                }.getOrElse { "{\"error\":\"${it.message}\"}" }
+            },
+            onOpenUiPrototypes = { showUiPrototypeMode = true }
+        )
+    } else {
+        DecoupledUiPrototypeShell(
+            sandboxDataDir = sandboxDataDir,
+            onBackToDiagnostics = {
+                NexusNativeBridge.nativeDisconnect()
+                showUiPrototypeMode = false
+            }
+        )
+    }
+}
+
+@Composable
+private fun MtaPortDiagnosticScreen(
+    diagJson: String,
+    userGtaDataPath: String,
+    onRefresh: () -> Unit,
+    onOpenUiPrototypes: () -> Unit
+) {
+    val obj = remember(diagJson) { runCatching { JSONObject(diagJson) }.getOrNull() }
+    val mtaVer = obj?.optString("mta_version", "inconnu") ?: "erreur"
+    val arch = obj?.optString("target_arch", "inconnu") ?: "inconnu"
+    val bsVer = obj?.optInt("bitstream_version", 0) ?: 0
+    val xmlOk = obj?.optBoolean("xml_engine_ok", false) ?: false
+    val luaOk = obj?.optBoolean("lua51_vm_ok", false) ?: false
+    val zonesOk = obj?.optBoolean("zone_names_ok", false) ?: false
+    val sampleZone = obj?.optString("sample_zone", "-") ?: "-"
+    val sampleCity = obj?.optString("sample_city", "-") ?: "-"
+    val syncOk = obj?.optBoolean("sync_structures_ok", false) ?: false
+    val cgameBound = obj?.optBoolean("cgame_interface_bound", false) ?: false
+    val rwReady = obj?.optBoolean("renderware_backend_implemented", false) ?: false
+    val subImpl = obj?.optInt("cgame_subsystems_implemented", 0) ?: 0
+    val subTotal = obj?.optInt("cgame_subsystems_total", 44) ?: 44
+    val userData = obj?.optJSONObject("user_game_data")
+    val userDataReady = userData?.optBoolean("ready", false) ?: false
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(
+                Brush.verticalGradient(
+                    listOf(Color(0xFF0A0F1C), Color(0xFF111827), Color(0xFF090D16))
+                )
+            )
+            .safeDrawingPadding()
+            .padding(16.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "PORTAGE ANDROID MTA:SA — BASE RÉELLE upstream/mtasa-blue (GPLv3)",
+                color = Color(0xFF38BDF8),
+                fontSize = 15.sp,
+                fontWeight = FontWeight.ExtraBold
+            )
+            Text(
+                text = "Build natif de diagnostic : aucun moteur cubique fictif. " +
+                    "Exécution directe de libmta_android_core.so ($mtaVer • $arch • BitStream v$bsVer).",
+                color = Color(0xFFCBD5E1),
+                fontSize = 12.sp
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                DiagnosticCard(
+                    title = "Modules réels upstream/mtasa-blue",
+                    modifier = Modifier.weight(1f),
+                    lines = listOf(
+                        "${statusMark(xmlOk)} Shared/XML + TinyXML-2 (CXML)",
+                        "${statusMark(luaOk)} vendor/lua 5.1.5 (VM Lua MTA)",
+                        "${statusMark(zonesOk)} CZoneNames R-Tree ($sampleZone, $sampleCity)",
+                        "${statusMark(syncOk)} SyncStructures.h + OpenNetBitStream",
+                        "${statusMark(cgameBound)} Contrat Client/sdk/game/CGame.h compilé ARM64"
+                    )
+                )
+                DiagnosticCard(
+                    title = "État du backend 3D & Données locales",
+                    modifier = Modifier.weight(1f),
+                    lines = listOf(
+                        "${statusMark(rwReady)} Backend RenderWare CGame ($subImpl/$subTotal sous-systèmes)",
+                        "${statusMark(userDataReady)} Données GTA:SA fournies par l'utilisateur",
+                        "Dossier externe attendu (non embarqué) :",
+                        userGtaDataPath,
+                        "Zéro ressource propriétaire Rockstar/Mobile SA dans l'APK."
+                    )
+                )
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Button(
+                    onClick = onRefresh,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0EA5E9))
+                ) {
+                    Text("Relancer le diagnostic natif MTA", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
+                Button(
+                    onClick = onOpenUiPrototypes,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF334155))
+                ) {
+                    Text("Tester les prototypes UI mobiles (découplés)", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
+            }
+        }
+    }
+}
+
+private fun statusMark(ok: Boolean): String = if (ok) "[OK]" else "[EN ATTENTE]"
+
+@Composable
+private fun DiagnosticCard(
+    title: String,
+    lines: List<String>,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .background(Color(0xCC111827), RoundedCornerShape(12.dp))
+            .border(1.dp, Color(0xFF334155), RoundedCornerShape(12.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Text(text = title, color = Color(0xFFF8FAFC), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+        lines.forEach { line ->
+            val color = when {
+                line.startsWith("[OK]") -> Color(0xFF4ADE80)
+                line.startsWith("[EN ATTENTE]") -> Color(0xFFFBBF24)
+                else -> Color(0xFF94A3B8)
+            }
+            Text(text = line, color = color, fontSize = 11.sp, lineHeight = 14.sp)
+        }
+    }
+}
+
+@Composable
+private fun DecoupledUiPrototypeShell(
+    sandboxDataDir: File,
+    onBackToDiagnostics: () -> Unit
+) {
     var snapshotJson by remember { mutableStateOf("{\"connected\":false}") }
     var hubStatus by remember { mutableStateOf("") }
 
-    // Real-time touch input states fed into the 60 Hz C++ simulation tick
     var joyX by remember { mutableFloatStateOf(0f) }
     var joyY by remember { mutableFloatStateOf(0f) }
     var camYaw by remember { mutableFloatStateOf(0f) }
     var camPitch by remember { mutableFloatStateOf(0.34f) }
     var isSprinting by remember { mutableStateOf(false) }
 
-    // Modal UI panels
     var showChatDialog by remember { mutableStateOf(false) }
     var showPhoneDialog by remember { mutableStateOf(false) }
     var showInventoryDialog by remember { mutableStateOf(false) }
 
-    // 60 Hz native engine & network tick loop
     LaunchedEffect(Unit) {
         while (true) {
             NexusNativeBridge.nativeTick(1f / 60f, joyX, joyY, camYaw, camPitch, isSprinting)
@@ -93,7 +272,7 @@ fun NexusMtaGameRoot(sandboxDataDir: File) {
 
     val root = remember(snapshotJson) { JSONObject(snapshotJson) }
     val connected = root.optBoolean("connected", false)
-    val serverName = root.optString("server_name", "NEXUS-MTA Hub")
+    val serverName = root.optString("server_name", "Prototypes UI Multi-Serveurs")
     val role = root.optString("assigned_role", "civilian")
     val cash = root.optString("cash", "0")
     val driving = root.optBoolean("driving", false)
@@ -133,11 +312,7 @@ fun NexusMtaGameRoot(sandboxDataDir: File) {
                     add(
                         ChatLineUi(
                             text = o.optString("text"),
-                            color = Color(
-                                red = o.optInt("r", 240),
-                                green = o.optInt("g", 244),
-                                blue = o.optInt("b", 248)
-                            )
+                            color = Color(o.optInt("r", 240), o.optInt("g", 244), o.optInt("b", 248))
                         )
                     )
                 }
@@ -209,27 +384,48 @@ fun NexusMtaGameRoot(sandboxDataDir: File) {
         } else ""
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        // LAYER 0: Live 60 FPS Hardware-Accelerated OpenGL ES 3.2 3D City World
-        Game3DSurface(modifier = Modifier.fillMaxSize())
-
+    // Fond neutre de banc d'essai (aucune ville cubique 3D fictive)
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF0B1120))
+    ) {
         if (!connected) {
-            // LAYER 1 (Disconnected): Multi-Server Hub Launcher over live rotating 3D city
-            ServerHubOverlay(
-                statusMessage = hubStatus,
-                onLaunchLocalProfile = { profileFile, nick, roleToken ->
-                    val profPath = File(sandboxDataDir, "profiles/$profileFile").absolutePath
-                    val resDir = File(sandboxDataDir, "resources").absolutePath
-                    val ok = NexusNativeBridge.nativeStartLocalServerAndConnect(profPath, resDir, nick, roleToken)
-                    hubStatus = if (ok) "" else "Échec du démarrage du serveur local ($profileFile)"
-                },
-                onConnectRemote = { host, port, nick, roleToken ->
-                    val ok = NexusNativeBridge.nativeConnect(host, port, nick, roleToken)
-                    hubStatus = if (ok) "Connexion UDP envoyée vers $host:$port..." else "Impossible d'ouvrir la socket UDP"
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .safeDrawingPadding()
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "BANC D'ESSAI PROTOTYPES UI DÉCOUPLÉS (sans moteur 3D cubique)",
+                        color = Color(0xFFFBBF24),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    HudChip("Retour Diagnostic MTA", Color(0xFF38BDF8), onBackToDiagnostics)
                 }
-            )
+                ServerHubOverlay(
+                    statusMessage = hubStatus,
+                    onLaunchLocalProfile = { profileFile, nick, roleToken ->
+                        val profPath = File(sandboxDataDir, "profiles/$profileFile").absolutePath
+                        val resDir = File(sandboxDataDir, "resources").absolutePath
+                        val ok = NexusNativeBridge.nativeStartLocalServerAndConnect(profPath, resDir, nick, roleToken)
+                        hubStatus = if (ok) "" else "Échec du démarrage du profil UI ($profileFile)"
+                    },
+                    onConnectRemote = { host, port, nick, roleToken ->
+                        val ok = NexusNativeBridge.nativeConnect(host, port, nick, roleToken)
+                        hubStatus = if (ok) "Connexion UDP envoyée vers $host:$port..." else "Impossible d'ouvrir la socket UDP"
+                    }
+                )
+            }
         } else {
-            // LAYER 1 (Connected): Right-half invisible touch surface for smooth 3D orbital camera drag
             if (!radialOpen && !showChatDialog && !showPhoneDialog && !showInventoryDialog) {
                 CameraDragSurface(
                     modifier = Modifier
@@ -242,22 +438,35 @@ fun NexusMtaGameRoot(sandboxDataDir: File) {
                 }
             }
 
-            // LAYER 2: Profile-Driven Dynamic HUD & Controls
+            // Bandeau central honnête indiquant l'absence de rendu 3D tant que RenderWare n'est pas relié
+            Column(
+                modifier = Modifier.align(Alignment.Center),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    text = "PROTOTYPE UI MOBILE (HORS MOTEUR 3D)",
+                    color = Color(0xFF64748B),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "En attente du backend RenderWare CGame • Position (${playerX.toInt()}, ${playerY.toInt()})",
+                    color = Color(0xFF475569),
+                    fontSize = 11.sp
+                )
+            }
+
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .safeDrawingPadding()
                     .padding(12.dp)
             ) {
-                // TOP-LEFT: Dynamic Radar Minimap + MTA In-Game Chatbox
                 Column(
                     modifier = Modifier.align(Alignment.TopStart),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.Top
-                    ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.Top) {
                         if (showMinimap) {
                             MiniRadar2D(
                                 playerX = playerX,
@@ -272,7 +481,6 @@ fun NexusMtaGameRoot(sandboxDataDir: File) {
                                     .border(1.5.dp, primaryColor.copy(alpha = 0.7f), RoundedCornerShape(cornerDp))
                             )
                         }
-                        // MTA Colored Chatbox (outputChatBox Lua + player chat)
                         Column(
                             modifier = Modifier
                                 .widthIn(max = 310.dp)
@@ -293,7 +501,6 @@ fun NexusMtaGameRoot(sandboxDataDir: File) {
                     }
                 }
 
-                // TOP-RIGHT: Economy, Action Chips (Chat /cmd, Phone, Inventory, Hub)
                 Column(
                     modifier = Modifier.align(Alignment.TopEnd),
                     horizontalAlignment = Alignment.End,
@@ -311,12 +518,9 @@ fun NexusMtaGameRoot(sandboxDataDir: File) {
                             }
                         }
                         HudChip("T Chat", primaryColor) { showChatDialog = true }
-                        if (featPhone) HudChip("📱 Tel", primaryColor) { showPhoneDialog = true }
-                        if (featInventory) HudChip("🎒 Sac", secondaryColor) { showInventoryDialog = true }
-                        HudChip("Serveurs", Color(0xFFFF3B5C)) {
-                            joyX = 0f; joyY = 0f
-                            NexusNativeBridge.nativeDisconnect()
-                        }
+                        if (featPhone) HudChip("Tel", primaryColor) { showPhoneDialog = true }
+                        if (featInventory) HudChip("Sac", secondaryColor) { showInventoryDialog = true }
+                        HudChip("Diagnostic MTA", Color(0xFF38BDF8), onBackToDiagnostics)
                     }
 
                     if (latestNotification.isNotBlank()) {
@@ -332,7 +536,6 @@ fun NexusMtaGameRoot(sandboxDataDir: File) {
                     }
                 }
 
-                // BOTTOM-LEFT: Analog Virtual Joystick (Walk / Steer + Accelerate)
                 Box(modifier = Modifier.align(Alignment.BottomStart).padding(start = 6.dp, bottom = 6.dp)) {
                     VirtualJoystick(
                         accentColor = primaryColor,
@@ -343,7 +546,6 @@ fun NexusMtaGameRoot(sandboxDataDir: File) {
                     )
                 }
 
-                // BOTTOM-CENTER: Speedometer when driving a 3D vehicle
                 if (driving && showSpeedo) {
                     Column(
                         modifier = Modifier
@@ -358,7 +560,6 @@ fun NexusMtaGameRoot(sandboxDataDir: File) {
                     }
                 }
 
-                // BOTTOM-RIGHT: Sprint / Exit Vehicle / Contextual Interaction / Radial Menu Trigger
                 if (!radialOpen) {
                     Column(
                         modifier = Modifier.align(Alignment.BottomEnd).padding(end = 6.dp, bottom = 6.dp),
@@ -425,7 +626,6 @@ fun NexusMtaGameRoot(sandboxDataDir: File) {
                     }
                 }
 
-                // RADIAL MENU OVERLAY
                 if (radialOpen && radialObj != null) {
                     val slicesJson = radialObj.optJSONArray("slices")
                     val slices = buildList {
@@ -476,7 +676,6 @@ fun NexusMtaGameRoot(sandboxDataDir: File) {
                 }
             }
 
-            // LAYER 3: Interactive RP Modals (Chat /cmd, Phone, Inventory)
             if (showChatDialog) {
                 MtaChatDialog(
                     primaryColor = primaryColor,

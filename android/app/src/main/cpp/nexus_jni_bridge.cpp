@@ -3,7 +3,6 @@
 #include "nexus/config/json.hpp"
 #include "nexus/net/game_client.hpp"
 #include "nexus/server/dedicated_server.hpp"
-#include "nexus_gles_renderer.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -29,7 +28,6 @@ namespace {
 std::mutex gStateMutex;
 std::unique_ptr<nexus::client::GameClient> gClient;
 std::unique_ptr<nexus::server::DedicatedServer> gLocalServer;
-nexus::android_gfx::GlesWorldRenderer gRenderer;
 
 bool gIsLocalDemo{false};
 nexus::core::Vec3 gLocalPosition{0.0f, 0.0f, 0.0f};
@@ -41,7 +39,6 @@ float gVehicleYawRad{0.0f};
 nexus::core::EntityId gDrivingVehicleId{nexus::core::kInvalidEntityId};
 std::string gLastSyncedPurchase{};
 int gSupplyKitCount{1};
-const auto gStartTime = std::chrono::steady_clock::now();
 
 std::string jstringToStd(JNIEnv* env, jstring jstr) {
     if (!jstr) return {};
@@ -50,11 +47,6 @@ std::string jstringToStd(JNIEnv* env, jstring jstr) {
     std::string out(chars);
     env->ReleaseStringUTFChars(jstr, chars);
     return out;
-}
-
-float elapsedSeconds() {
-    const auto now = std::chrono::steady_clock::now();
-    return std::chrono::duration<float>(now - gStartTime).count();
 }
 
 void seedDemoCityEntities(nexus::server::DedicatedServer& srv, nexus::core::EntityId ownerPlayerId) {
@@ -147,60 +139,6 @@ void syncDrivingStateFromWorld() {
     } catch (...) {
         gDrivingVehicleId = nexus::core::kInvalidEntityId;
     }
-}
-
-nexus::android_gfx::RenderSceneSnapshot buildRenderSnapshotLocked() {
-    nexus::android_gfx::RenderSceneSnapshot snap{};
-    snap.elapsedSec = elapsedSeconds();
-    snap.cameraYawRad = gCameraYawRad;
-    snap.cameraPitchRad = gCameraPitchRad;
-    snap.speedKmh = std::abs(gVehicleSpeedMps) * 3.6f;
-
-    if (!gClient || !gClient->isConnected()) {
-        snap.connected = false;
-        // Showcase demo entities for background orbital city view in Hub
-        nexus::core::Element b1{};
-        b1.id = 10; b1.type = nexus::core::EntityType::Building; b1.tag = "shop_247";
-        b1.position = {-11.0f, 9.0f, 0.0f}; b1.states["open"] = "true";
-        nexus::core::Element b2{};
-        b2.id = 11; b2.type = nexus::core::EntityType::Building; b2.tag = "bank_central";
-        b2.position = {11.5f, 9.0f, 0.0f}; b2.states["open"] = "true";
-        nexus::core::Element v1{};
-        v1.id = 12; v1.type = nexus::core::EntityType::Vehicle; v1.tag = "police_cruiser";
-        v1.position = {3.6f, 2.8f, 0.0f}; v1.states["engine"] = "on";
-        nexus::core::Element v2{};
-        v2.id = 13; v2.type = nexus::core::EntityType::Vehicle; v2.tag = "sports_gt";
-        v2.position = {-3.6f, 3.4f, 0.0f}; v2.states["locked"] = "false";
-        snap.elements = {b1, b2, v1, v2};
-        return snap;
-    }
-
-    snap.connected = true;
-    snap.localPlayerId = gClient->localPlayerId();
-    snap.drivingVehicleId = gDrivingVehicleId;
-    snap.focusPos = gLocalPosition;
-    snap.theme = gClient->uiState().theme();
-    snap.elements = gClient->world().snapshotAll();
-
-    // Keep local player/vehicle smooth on client render even between server snapshots
-    for (auto& elem : snap.elements) {
-        if (elem.id == snap.localPlayerId) {
-            elem.position = gLocalPosition;
-            elem.forward = gLocalForward;
-        }
-        if (gDrivingVehicleId != nexus::core::kInvalidEntityId && elem.id == gDrivingVehicleId) {
-            elem.position = gLocalPosition;
-            elem.forward = {std::sin(gVehicleYawRad), std::cos(gVehicleYawRad), 0.0f};
-        }
-    }
-
-    if (gDrivingVehicleId == nexus::core::kInvalidEntityId) {
-        const auto candidates = gClient->scanNearbyInteractions();
-        if (!candidates.empty()) {
-            snap.highlightedTargetId = candidates.front().targetId;
-        }
-    }
-    return snap;
 }
 
 std::string buildUiSnapshotJsonLocked() {
@@ -744,36 +682,6 @@ Java_com_nexusmp_client_bridge_NexusNativeBridge_nativeGetUiSnapshotJson(
     std::lock_guard<std::mutex> lock(gStateMutex);
     const std::string json = buildUiSnapshotJsonLocked();
     return env->NewStringUTF(json.c_str());
-}
-
-// --- OpenGL ES 3.2 Native Render Thread Hooks ---
-
-JNIEXPORT void JNICALL
-Java_com_nexusmp_client_bridge_NexusNativeBridge_nativeGlesInit(
-    JNIEnv* /*env*/,
-    jobject /*thiz*/) {
-    gRenderer.init();
-}
-
-JNIEXPORT void JNICALL
-Java_com_nexusmp_client_bridge_NexusNativeBridge_nativeGlesResize(
-    JNIEnv* /*env*/,
-    jobject /*thiz*/,
-    jint width,
-    jint height) {
-    gRenderer.resize(static_cast<int>(width), static_cast<int>(height));
-}
-
-JNIEXPORT void JNICALL
-Java_com_nexusmp_client_bridge_NexusNativeBridge_nativeGlesRenderFrame(
-    JNIEnv* /*env*/,
-    jobject /*thiz*/) {
-    nexus::android_gfx::RenderSceneSnapshot snap{};
-    {
-        std::lock_guard<std::mutex> lock(gStateMutex);
-        snap = buildRenderSnapshotLocked();
-    }
-    gRenderer.render(snap);
 }
 
 } // extern "C"

@@ -1,0 +1,3 @@
+[submodule "upstream/mtasa-blue"]
+	path = upstream/mtasa-blue
+	url = https://github.com/multitheftauto/mtasa-blue.git

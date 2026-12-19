@@ -1,0 +1,147 @@
+# =============================================================================
+# mta_port — Véritable adaptation CMake de upstream/mtasa-blue (GNU GPLv3)
+# Cibles : Linux (x86_64/arm64) et Android NDK (arm64-v8a/x86_64)
+# =============================================================================
+
+get_filename_component(NEXUS_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+set(MTA_BLUE_DIR "${NEXUS_REPO_ROOT}/upstream/mtasa-blue")
+
+if(NOT EXISTS "${MTA_BLUE_DIR}/Shared/sdk/SharedUtil.h")
+    message(FATAL_ERROR
+        "Le sous-module upstream/mtasa-blue est absent ! "
+        "Exécutez : git submodule update --init --recursive")
+endif()
+
+# 1. MTA Vendor: Openwall Blowfish/bcrypt (portable C, BF_ASM=0 pour x64 & ARM64)
+add_library(mta_bcrypt STATIC
+    "${MTA_BLUE_DIR}/vendor/bcrypt/crypt_blowfish.c"
+    "${MTA_BLUE_DIR}/vendor/bcrypt/crypt_gensalt.c"
+    "${MTA_BLUE_DIR}/vendor/bcrypt/wrapper.c"
+)
+target_compile_definitions(mta_bcrypt PRIVATE BF_ASM=0)
+target_include_directories(mta_bcrypt SYSTEM PUBLIC "${MTA_BLUE_DIR}/vendor")
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(mta_bcrypt PRIVATE -w)
+endif()
+
+# 2. MTA Vendor: TinyXML-2
+add_library(mta_tinyxml2 STATIC
+    "${MTA_BLUE_DIR}/vendor/tinyxml2/tinyxml2.cpp"
+)
+target_include_directories(mta_tinyxml2 SYSTEM PUBLIC "${MTA_BLUE_DIR}/vendor/tinyxml2")
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(mta_tinyxml2 PRIVATE -w)
+endif()
+
+# 3. MTA Vendor: Véritable VM Lua 5.1.5 de MTA:SA (avec lutf8lib.c)
+file(GLOB MTA_LUA51_SOURCES CONFIGURE_DEPENDS "${MTA_BLUE_DIR}/vendor/lua/src/*.c")
+add_library(mta_lua51 STATIC ${MTA_LUA51_SOURCES})
+target_include_directories(mta_lua51 SYSTEM PUBLIC
+    "${MTA_BLUE_DIR}/vendor/lua/src"
+    "${MTA_BLUE_DIR}/vendor"
+)
+if(UNIX AND NOT ANDROID)
+    target_link_libraries(mta_lua51 PUBLIC m dl)
+elseif(ANDROID)
+    target_link_libraries(mta_lua51 PUBLIC m)
+endif()
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(mta_lua51 PRIVATE -w)
+endif()
+
+# 4. MTA Shared/XML + SharedUtil (Single ODR via CXMLImpl.cpp -> SharedUtil.hpp)
+add_library(mta_xml STATIC
+    "${MTA_BLUE_DIR}/Shared/XML/CXMLArray.cpp"
+    "${MTA_BLUE_DIR}/Shared/XML/CXMLAttributeImpl.cpp"
+    "${MTA_BLUE_DIR}/Shared/XML/CXMLAttributesImpl.cpp"
+    "${MTA_BLUE_DIR}/Shared/XML/CXMLFileImpl.cpp"
+    "${MTA_BLUE_DIR}/Shared/XML/CXMLImpl.cpp"
+    "${MTA_BLUE_DIR}/Shared/XML/CXMLNodeImpl.cpp"
+    "${MTA_BLUE_DIR}/Shared/XML/XML.cpp"
+)
+target_compile_features(mta_xml PUBLIC cxx_std_20)
+target_include_directories(mta_xml PRIVATE "${MTA_BLUE_DIR}/Shared/XML")
+target_include_directories(mta_xml SYSTEM PUBLIC
+    "${MTA_BLUE_DIR}/Shared/sdk"
+    "${MTA_BLUE_DIR}/vendor/tinyxml2"
+    "${MTA_BLUE_DIR}/vendor"
+)
+target_link_libraries(mta_xml PUBLIC mta_tinyxml2 mta_bcrypt)
+if(UNIX AND NOT ANDROID)
+    target_link_libraries(mta_xml PUBLIC pthread rt)
+endif()
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(mta_xml PRIVATE -w)
+endif()
+
+# 5. MTA Shared/mods/deathmatch/logic (CZoneNames, CIdArray, CStringName)
+add_library(mta_shared_logic STATIC
+    "${MTA_BLUE_DIR}/Shared/mods/deathmatch/logic/CZoneNames.cpp"
+    "${MTA_BLUE_DIR}/Shared/mods/deathmatch/logic/CIdArray.cpp"
+    "${MTA_BLUE_DIR}/Shared/mods/deathmatch/logic/CStringName.cpp"
+)
+target_compile_features(mta_shared_logic PUBLIC cxx_std_20)
+target_include_directories(mta_shared_logic PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/compat_inc")
+target_include_directories(mta_shared_logic SYSTEM PUBLIC
+    "${MTA_BLUE_DIR}/Shared/mods/deathmatch/logic"
+    "${MTA_BLUE_DIR}/Shared/sdk"
+    "${MTA_BLUE_DIR}/vendor"
+)
+target_link_libraries(mta_shared_logic PUBLIC mta_xml mta_lua51)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(mta_shared_logic PRIVATE -w)
+endif()
+
+# 6. Implémentation Open-Source GPLv3 des interfaces réseau MTA (NetBitStreamInterface, CNet, CNetServer)
+add_library(mta_net_open STATIC
+    net/src/open_bitstream.cpp
+    net/src/open_client_net.cpp
+    net/src/open_server_net.cpp
+)
+target_compile_features(mta_net_open PUBLIC cxx_std_20)
+target_include_directories(mta_net_open PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/net/include"
+)
+target_include_directories(mta_net_open SYSTEM PUBLIC
+    "${MTA_BLUE_DIR}/Shared/sdk"
+    "${MTA_BLUE_DIR}/Client/sdk"
+    "${MTA_BLUE_DIR}/Server/sdk"
+    "${MTA_BLUE_DIR}/vendor"
+)
+target_link_libraries(mta_net_open PUBLIC mta_xml)
+if(WIN32)
+    target_link_libraries(mta_net_open PUBLIC ws2_32)
+endif()
+
+# 7. Couche d'adaptation Android pour Client/sdk/game/CGame.h
+add_library(mta_game_android STATIC
+    game_android/src/android_game_backend.cpp
+)
+target_compile_features(mta_game_android PUBLIC cxx_std_20)
+target_include_directories(mta_game_android PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/game_android/include"
+)
+target_include_directories(mta_game_android SYSTEM PUBLIC
+    "${MTA_BLUE_DIR}/Client/sdk"
+    "${MTA_BLUE_DIR}/Shared/sdk"
+    "${MTA_BLUE_DIR}/Shared/mods/deathmatch/logic"
+    "${MTA_BLUE_DIR}/vendor"
+)
+target_link_libraries(mta_game_android PUBLIC mta_shared_logic mta_net_open mta_xml mta_lua51)
+
+# 8. Suite de tests automatisés du portage réel mtasa-blue
+if(NEXUS_BUILD_EXECUTABLES AND NOT ANDROID)
+    add_executable(mta_port_tests
+        tests/mta_port_tests.cpp
+        tests/mta_net_server_harness.cpp
+    )
+    target_compile_features(mta_port_tests PRIVATE cxx_std_20)
+    target_link_libraries(mta_port_tests PRIVATE
+        mta_game_android
+        mta_net_open
+        mta_shared_logic
+        mta_xml
+        mta_lua51
+    )
+    add_test(NAME MtaBlueRealPortSuite COMMAND mta_port_tests WORKING_DIRECTORY "${NEXUS_REPO_ROOT}")
+endif()

@@ -1,8 +1,9 @@
 package com.nexusmp.client.bridge
 
 /**
- * Thread-safe JNI façade over libnexus_android.so (C++20 Core Engine, Embedded DedicatedServer,
- * UDP Net, Lua 5.4 Sandbox, Radial Engine & OpenGL ES 3.2 3D Renderer).
+ * Pont JNI vers libnexus_android.so pour les prototypes d'interface mobile découplés
+ * (Profils multi-serveurs, Roue radiale, Interactions contextuelles, Chat, Téléphone, Inventaire).
+ * Note : le rendu 3D cubique provisoire a été retiré ; le cœur MTA réel réside dans libmta_android_core.so.
  */
 object NexusNativeBridge {
     init {
@@ -37,9 +38,4 @@ object NexusNativeBridge {
     external fun nativeSendChatOrCommand(text: String)
     external fun nativeTriggerServerEvent(eventName: String, arg: String)
     external fun nativeGetUiSnapshotJson(): String
-
-    // OpenGL ES 3.2 render thread callbacks (invoked by GLSurfaceView.Renderer)
-    external fun nativeGlesInit()
-    external fun nativeGlesResize(width: Int, height: Int)
-    external fun nativeGlesRenderFrame()
 }

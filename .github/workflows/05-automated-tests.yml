@@ -1,4 +1,4 @@
-name: "05 - Tests Automatisés & Audit Sécurité"
+name: "05 - Tests Automatisés, GPLv3 & Audit Sécurité"
 
 on:
   pull_request:
@@ -16,32 +16,49 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
-  security-and-config-audit:
-    name: "Audit Sécurité Dépôt & Validation JSON"
+  security-and-license-audit:
+    name: "Audit Sécurité, GPLv3, Absence d'Assets Propriétaires & JSON"
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
     steps:
-      - name: "Récupérer le dépôt Git"
+      - name: "Récupérer le dépôt Git et le sous-module officiel mtasa-blue"
         uses: actions/checkout@v4
+        with:
+          submodules: true
 
-      - name: "Vérifier l'absence de clés privées, keystores ou secrets dans le dépôt"
+      - name: "Vérifier GPLv3, absence de clés privées et absence d'assets propriétaires GTA"
         shell: bash
         run: |
           set -euo pipefail
-          FORBIDDEN=$(git ls-files | grep -E '\.(jks|keystore|p12|pfx|pem|key)$|^\.env(\.|$)' || true)
-          if [[ -n "${FORBIDDEN}" ]]; then
-            echo "::error::Fichiers sensibles détectés dans Git : ${FORBIDDEN}"
+          test -f LICENSE || { echo "::error::Fichier LICENSE (GPLv3) manquant"; exit 1; }
+          grep -q "GNU GENERAL PUBLIC LICENSE" LICENSE || { echo "::error::LICENSE n'est pas GPLv3"; exit 1; }
+          test -f upstream/mtasa-blue/LICENSE || { echo "::error::Sous-module upstream/mtasa-blue absent"; exit 1; }
+
+          FORBIDDEN_SECRETS=$(git ls-files | grep -E '\.(jks|keystore|p12|pfx|pem|key)$|^\.env(\.|$)' || true)
+          if [[ -n "${FORBIDDEN_SECRETS}" ]]; then
+            echo "::error::Fichiers sensibles détectés dans Git : ${FORBIDDEN_SECRETS}"
             exit 1
           fi
-          echo "OK : aucune clé privée, keystore ou fichier .env suivi dans le dépôt."
+
+          FORBIDDEN_ASSETS=$(git ls-files | grep -iE '\.(img|dff|txd|ifp|osw|scm)$|^files\.zip$' || true)
+          if [[ -n "${FORBIDDEN_ASSETS}" ]]; then
+            echo "::error::Fichiers propriétaires GTA détectés dans Git : ${FORBIDDEN_ASSETS}"
+            exit 1
+          fi
+
+          if git ls-files | grep -qE 'nexus_gles_renderer|Game3DSurface'; then
+            echo "::error::Ancien rendu 3D cubique encore suivi dans Git !"
+            exit 1
+          fi
+          echo "OK : GPLv3 présent, zéro secret, zéro asset propriétaire, rendu cubique retiré."
 
       - name: "Valider tous les profils JSON et manifestes de ressources"
         shell: bash
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import glob, json, sys
+          import glob, json
           files = sorted(glob.glob("profiles/*.json") + glob.glob("resources/*/resource.json"))
           assert files, "Aucun fichier JSON trouvé"
           for path in files:
@@ -51,8 +68,8 @@ jobs:
           PY
 
   cpp-sanitizers-matrix:
-    name: "Tests C++20 + Lua 5.4 + UDP (ASan/UBSan - ${{ matrix.compiler }})"
-    needs: security-and-config-audit
+    name: "Tests C++20 mtasa-blue + OpenNet + Profils (ASan/UBSan - ${{ matrix.compiler }})"
+    needs: security-and-license-audit
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -67,8 +84,10 @@ jobs:
             cxx: clang++
 
     steps:
-      - name: "Récupérer le dépôt Git"
+      - name: "Récupérer le dépôt Git et le sous-module officiel mtasa-blue"
         uses: actions/checkout@v4
+        with:
+          submodules: true
 
       - name: "Vérifier et installer les dépendances (GCC, Clang, CMake, Ninja)"
         shell: bash
@@ -93,7 +112,7 @@ jobs:
             -DCMAKE_CXX_FLAGS="-Wall -Wextra"
           cmake --build "build-test-${{ matrix.compiler }}" -j"$(nproc)"
 
-      - name: "Exécuter la suite complète de tests et la simulation réseau sous ASan/UBSan"
+      - name: "Exécuter MtaBlueRealPortSuite & NexusEngineFullSuite sous ASan/UBSan/LSan"
         env:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
@@ -103,7 +122,7 @@ jobs:
           REPORT_DIR="${GITHUB_WORKSPACE}/dist/test-reports-${{ matrix.compiler }}"
           mkdir -p "${REPORT_DIR}"
           ctest --test-dir "build-test-${{ matrix.compiler }}" \
-            --output-on-failure \
+            --output-on-failure -V \
             --output-junit "${REPORT_DIR}/ctest-junit.xml" \
             | tee "${REPORT_DIR}/ctest.log"
           "./build-test-${{ matrix.compiler }}/nexus_client_sim" \
@@ -113,7 +132,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: nexus-test-reports-${{ matrix.compiler }}-${{ github.sha }}
+          name: mta-test-reports-${{ matrix.compiler }}-${{ github.sha }}
           path: dist/test-reports-${{ matrix.compiler }}/
           retention-days: ${{ startsWith(github.ref, 'refs/tags/') && 30 || 7 }}
           if-no-files-found: warn

@@ -1,4 +1,4 @@
-name: "03 - Build APK Android"
+name: "03 - Build APK Diagnostic Portage MTA Android"
 
 on:
   pull_request:
@@ -16,45 +16,32 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
-  build-apk:
-    name: "Génération APK (${{ startsWith(github.ref, 'refs/tags/') && 'Stable Release' || 'Dev Debug' }})"
+  build-diagnostic-apk:
+    name: "Empaquetage APK Diagnostic NDK mtasa-blue (sans faux jeu cubique)"
     runs-on: ubuntu-latest
     timeout-minutes: 40
 
-    outputs:
-      version: ${{ steps.meta.outputs.version }}
-      is_tag: ${{ steps.meta.outputs.is_tag }}
-      artifact_name: ${{ steps.meta.outputs.artifact_name }}
-
     steps:
-      - name: "Récupérer le dépôt Git"
+      - name: "Récupérer le dépôt Git et le sous-module officiel mtasa-blue"
         uses: actions/checkout@v4
+        with:
+          submodules: true
 
-      - name: "Déterminer le type d'APK (Dev Debug vs Tag Release)"
+      - name: "Déterminer les métadonnées de build"
         id: meta
         shell: bash
         run: |
           set -euo pipefail
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VER="${GITHUB_REF_NAME#v}"
-            echo "is_tag=true" >> "$GITHUB_OUTPUT"
             echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-            echo "version_name=${VER}" >> "$GITHUB_OUTPUT"
-            echo "version_code=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
-            echo "gradle_task=:app:assembleRelease" >> "$GITHUB_OUTPUT"
-            echo "apk_glob=android/app/build/outputs/apk/release/*.apk" >> "$GITHUB_OUTPUT"
+            echo "version_name=${GITHUB_REF_NAME#v}-mta-port-diag" >> "$GITHUB_OUTPUT"
             echo "retention=30" >> "$GITHUB_OUTPUT"
-            echo "artifact_name=nexus-android-apk-release-${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           else
-            echo "is_tag=false" >> "$GITHUB_OUTPUT"
             echo "version=dev-${GITHUB_SHA::8}" >> "$GITHUB_OUTPUT"
-            echo "version_name=0.1.0-dev.${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
-            echo "version_code=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
-            echo "gradle_task=:app:assembleDebug" >> "$GITHUB_OUTPUT"
-            echo "apk_glob=android/app/build/outputs/apk/debug/*.apk" >> "$GITHUB_OUTPUT"
+            echo "version_name=0.3.0-mta-port-diag.${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
             echo "retention=7" >> "$GITHUB_OUTPUT"
-            echo "artifact_name=nexus-android-apk-debug-dev-${GITHUB_SHA::8}" >> "$GITHUB_OUTPUT"
           fi
+          echo "version_code=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
 
       - name: "Configurer JDK 17"
         uses: actions/setup-java@v5
@@ -67,11 +54,12 @@ jobs:
         with:
           gradle-version: "8.11.1"
 
-      - name: "Vérifier et installer Android SDK / NDK / CMake"
+      - name: "Vérifier et installer Android SDK / NDK r27 / CMake 3.22.1"
         shell: bash
         run: |
           set -euo pipefail
           test -n "${ANDROID_HOME:-}" || { echo "::error::ANDROID_HOME manquant"; exit 1; }
+          test -f upstream/mtasa-blue/Shared/sdk/SharedUtil.h || { echo "::error::Sous-module upstream/mtasa-blue manquant"; exit 1; }
           SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
           yes | "${SDKMANAGER}" --licenses > /dev/null || true
           "${SDKMANAGER}" --install \
@@ -79,125 +67,48 @@ jobs:
             "build-tools;35.0.0" \
             "ndk;27.1.12297006" \
             "cmake;3.22.1"
-          df -h .
 
-      - name: "Exécuter les tests unitaires avant empaquetage APK"
+      - name: "Exécuter les tests unitaires avant empaquetage"
         working-directory: android
         shell: bash
         run: |
           set -euo pipefail
           gradle --no-daemon --stacktrace :app:testDebugUnitTest
 
-      - name: "Préparer le keystore temporaire de signature (Tags stables avec Secrets GitHub uniquement)"
-        if: steps.meta.outputs.is_tag == 'true'
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ -n "${ANDROID_KEYSTORE_BASE64}" ]]; then
-            echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${RUNNER_TEMP}/release.keystore"
-            chmod 600 "${RUNNER_TEMP}/release.keystore"
-            echo "Signature Release activée via GitHub Secrets (stockage temporaire hors dépôt)."
-          else
-            echo "::warning::Secrets de signature Android non configurés : un APK Release non signé sera généré."
-          fi
-
-      - name: "Générer l'APK Android"
+      - name: "Générer l'APK de diagnostic NDK (honnêtement étiqueté, non-release finale)"
         working-directory: android
         env:
           NEXUS_VERSION_NAME: ${{ steps.meta.outputs.version_name }}
           NEXUS_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
-          NEXUS_KEYSTORE_PATH: ${{ runner.temp }}/release.keystore
-          NEXUS_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          NEXUS_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          NEXUS_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "${{ steps.meta.outputs.is_tag }}" == "true" ]]; then
-            if [[ -f "${RUNNER_TEMP}/release.keystore" ]]; then
-              gradle --no-daemon --stacktrace :app:assembleRelease
-            else
-              # Sans keystore de production configuré, génère aussi l'APK debug signé par Gradle (directement installable sur Android/émulateur)
-              gradle --no-daemon --stacktrace :app:assembleRelease :app:assembleDebug
-            fi
-          else
-            gradle --no-daemon --stacktrace ${{ steps.meta.outputs.gradle_task }}
-          fi
+          gradle --no-daemon --stacktrace :app:assembleDebug
 
-      - name: "Nettoyer immédiatement tout keystore temporaire"
-        if: always()
-        shell: bash
-        run: |
-          rm -f "${RUNNER_TEMP}/release.keystore"
-
-      - name: "Vérifier le contenu réel de l'APK (ABIs natives & empreintes SHA-256)"
+      - name: "Vérifier le contenu réel de l'APK (libmta_android_core.so présent, zéro asset propriétaire)"
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist/apk
           VER="${{ steps.meta.outputs.version }}"
-          if [[ "${{ steps.meta.outputs.is_tag }}" == "true" ]]; then
-            if ls android/app/build/outputs/apk/release/*-unsigned.apk >/dev/null 2>&1; then
-              cp android/app/build/outputs/apk/release/*-unsigned.apk "dist/apk/NexusMP-${VER}-release-unsigned.apk"
-            elif ls android/app/build/outputs/apk/release/*.apk >/dev/null 2>&1; then
-              cp android/app/build/outputs/apk/release/*.apk "dist/apk/NexusMP-${VER}-release-signed.apk"
-            fi
-            if ls android/app/build/outputs/apk/debug/*.apk >/dev/null 2>&1; then
-              cp android/app/build/outputs/apk/debug/*.apk "dist/apk/NexusMP-${VER}-installable-debug.apk"
-            fi
-          else
-            cp android/app/build/outputs/apk/debug/*.apk "dist/apk/NexusMP-${VER}-debug.apk"
+          APK_OUT="dist/apk/MTA-Android-Port-Diagnostic-${VER}.apk"
+          cp android/app/build/outputs/apk/debug/*.apk "${APK_OUT}"
+          echo "=== Inspection de ${APK_OUT} ==="
+          unzip -l "${APK_OUT}" | grep -E "libmta_android_core\.so|libnexus_android\.so"
+          unzip -l "${APK_OUT}" | grep -q "lib/arm64-v8a/libmta_android_core.so" || { echo "::error::libmta_android_core.so arm64-v8a absent"; exit 1; }
+          unzip -l "${APK_OUT}" | grep -q "lib/x86_64/libmta_android_core.so" || { echo "::error::libmta_android_core.so x86_64 absent"; exit 1; }
+          unzip -l "${APK_OUT}" | grep -q "lib/arm64-v8a/libnexus_android.so" || { echo "::error::libnexus_android.so arm64-v8a absent"; exit 1; }
+          if unzip -l "${APK_OUT}" | grep -iE '\.(img|dff|txd|ifp|osw|scm)$'; then
+            echo "::error::Ressources propriétaires GTA détectées dans l'APK !"
+            exit 1
           fi
-          APK_FILES=(dist/apk/*.apk)
-          test -f "${APK_FILES[0]}" || { echo "::error::Aucun APK généré"; exit 1; }
-          for APK_FILE in "${APK_FILES[@]}"; do
-            echo "=== Inspection de ${APK_FILE} ==="
-            unzip -l "${APK_FILE}" | grep "libnexus_android.so"
-            unzip -l "${APK_FILE}" | grep -q "lib/arm64-v8a/libnexus_android.so" || { echo "::error::ABI arm64-v8a absente de ${APK_FILE}"; exit 1; }
-            unzip -l "${APK_FILE}" | grep -q "lib/x86_64/libnexus_android.so" || { echo "::error::ABI x86_64 absente de ${APK_FILE}"; exit 1; }
-            unzip -l "${APK_FILE}" | grep -q "assets/profiles/vice_miami_rp.json" || { echo "::error::Profils absents de assets/ dans ${APK_FILE}"; exit 1; }
-            unzip -l "${APK_FILE}" | grep -q "assets/resources/freeroam_rp/meta.xml" || { echo "::error::Ressource MTA meta.xml absente de ${APK_FILE}"; exit 1; }
-            unzip -l "${APK_FILE}" | grep -q "assets/acl.xml" || { echo "::error::acl.xml absent de ${APK_FILE}"; exit 1; }
-          done
           (cd dist/apk && sha256sum *.apk > SHA256SUMS.txt)
           cat dist/apk/SHA256SUMS.txt
 
-      - name: "Archiver l'APK comme artefact GitHub"
+      - name: "Archiver l'APK de diagnostic du portage MTA"
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.meta.outputs.artifact_name }}
+          name: mta-android-port-diagnostic-apk-${{ steps.meta.outputs.version }}
           path: dist/apk/
           retention-days: ${{ steps.meta.outputs.retention }}
           if-no-files-found: error
-
-  publish-apk-release:
-    name: "Publier l'APK dans GitHub Release (Tag stable)"
-    needs: build-apk
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-
-    steps:
-      - name: "Télécharger l'artefact APK compilé"
-        uses: actions/download-artifact@v4
-        with:
-          name: ${{ needs.build-apk.outputs.artifact_name }}
-          path: release-apk
-
-      - name: "Attacher l'APK à la GitHub Release"
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" release-apk/* --repo "${GITHUB_REPOSITORY}" --clobber
-          else
-            gh release create "${GITHUB_REF_NAME}" release-apk/* \
-              --repo "${GITHUB_REPOSITORY}" \
-              --title "NEXUS-MP ${GITHUB_REF_NAME}" \
-              --generate-notes || gh release upload "${GITHUB_REF_NAME}" release-apk/* --repo "${GITHUB_REPOSITORY}" --clobber
-          fi
