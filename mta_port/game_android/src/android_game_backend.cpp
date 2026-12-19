@@ -35,6 +35,11 @@ extern "C" {
 // Export officiel de upstream/mtasa-blue/Shared/XML/XML.cpp
 extern "C" CXML* InitXMLInterface(const char* szSaveFlagDirectory);
 
+// Fonctions clés Itanium ABI non-pures de upstream/mtasa-blue/Client/sdk/game/CGame.h (lignes 193-194)
+// nécessaires pour émettre la vtable et le typeinfo de CGame sur GCC/Clang/Android NDK.
+void CGame::SetJetpackWeaponEnabled(eWeaponType, bool) {}
+bool CGame::GetJetpackWeaponEnabled(eWeaponType) { return false; }
+
 namespace mta_port::game_android {
 
 CXML* GetProcessXmlInterface() {
