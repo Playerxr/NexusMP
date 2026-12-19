@@ -10,20 +10,26 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../../../.. ${CMAKE_CURRENT_BINA
 
 find_library(ANDROID_LOG_LIB log)
 find_library(ANDROID_CORE_LIB android)
+find_library(GLESV3_LIB GLESv3)
 
 # 1. VÉRITABLE COEUR MTA:SA PORTÉ POUR ANDROID (upstream/mtasa-blue — GPLv3)
+#    Inclut le moteur RenderWare open-source OpenGL ES 3.0 (IMG/IDE/IPL/DFF/TexDB)
+#    et la logique client MTA (CEvents, CElementIDs, Lua 5.1, MtaClientSession).
 #    Symboles internes (dont Lua 5.1 MTA) isolés via --exclude-libs,ALL.
 add_library(mta_android_core SHARED
     mta_android_jni.cpp
+    rw_gles_world_renderer.cpp
 )
 target_link_libraries(mta_android_core
     PRIVATE
         mta_client_logic
         mta_game_android
+        mta_renderware
         mta_net_open
         mta_shared_logic
         mta_xml
         mta_lua51
+        ${GLESV3_LIB}
         ${ANDROID_LOG_LIB}
         ${ANDROID_CORE_LIB}
 )

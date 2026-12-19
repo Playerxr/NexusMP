@@ -2,7 +2,9 @@ package com.nexusmp.client
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -12,6 +14,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -20,6 +23,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -28,8 +32,14 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.nexusmp.client.bridge.MtaNativeBridge
 import com.nexusmp.client.bridge.NexusNativeBridge
+import com.nexusmp.client.data.DataTransferProgress
+import com.nexusmp.client.data.GtaDataManager
 import com.nexusmp.client.ui.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 
@@ -80,10 +90,17 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        MtaNativeBridge.nativeRwUnmount()
         MtaNativeBridge.nativeMtaDisconnect()
         NexusNativeBridge.nativeDisconnect()
         super.onDestroy()
     }
+}
+
+private enum class AppScreenMode {
+    DIAGNOSTICS,
+    RENDERWARE_WORLD,
+    UI_PROTOTYPES
 }
 
 @Composable
@@ -92,38 +109,75 @@ fun MtaAndroidPortRoot(
     userGtaDataDir: File,
     initialMtaDiagJson: String
 ) {
-    var showUiPrototypeMode by remember { mutableStateOf(false) }
+    var screenMode by remember { mutableStateOf(AppScreenMode.DIAGNOSTICS) }
     var mtaDiagJson by remember { mutableStateOf(initialMtaDiagJson) }
 
-    if (!showUiPrototypeMode) {
-        MtaPortDiagnosticScreen(
-            diagJson = mtaDiagJson,
-            userGtaDataPath = userGtaDataDir.absolutePath,
-            onRefresh = {
-                mtaDiagJson = runCatching {
-                    MtaNativeBridge.nativeGetMtaPortDiagnosticsJson(userGtaDataDir.absolutePath)
-                }.getOrElse { "{\"error\":\"${it.message}\"}" }
-            },
-            onOpenUiPrototypes = { showUiPrototypeMode = true }
-        )
-    } else {
-        DecoupledUiPrototypeShell(
-            sandboxDataDir = sandboxDataDir,
-            onBackToDiagnostics = {
-                NexusNativeBridge.nativeDisconnect()
-                showUiPrototypeMode = false
-            }
-        )
+    when (screenMode) {
+        AppScreenMode.DIAGNOSTICS -> {
+            MtaPortDiagnosticScreen(
+                diagJson = mtaDiagJson,
+                userGtaDataDir = userGtaDataDir,
+                onRefresh = {
+                    mtaDiagJson = runCatching {
+                        MtaNativeBridge.nativeGetMtaPortDiagnosticsJson(userGtaDataDir.absolutePath)
+                    }.getOrElse { "{\"error\":\"${it.message}\"}" }
+                },
+                onOpenRenderWareWorld = { screenMode = AppScreenMode.RENDERWARE_WORLD },
+                onOpenUiPrototypes = { screenMode = AppScreenMode.UI_PROTOTYPES }
+            )
+        }
+        AppScreenMode.RENDERWARE_WORLD -> {
+            RenderWareWorldScreen(
+                dataRootPath = userGtaDataDir.absolutePath,
+                onBack = { screenMode = AppScreenMode.DIAGNOSTICS }
+            )
+        }
+        AppScreenMode.UI_PROTOTYPES -> {
+            DecoupledUiPrototypeShell(
+                sandboxDataDir = sandboxDataDir,
+                onBackToDiagnostics = {
+                    NexusNativeBridge.nativeDisconnect()
+                    screenMode = AppScreenMode.DIAGNOSTICS
+                }
+            )
+        }
     }
 }
 
 @Composable
 private fun MtaPortDiagnosticScreen(
     diagJson: String,
-    userGtaDataPath: String,
+    userGtaDataDir: File,
     onRefresh: () -> Unit,
+    onOpenRenderWareWorld: () -> Unit,
     onOpenUiPrototypes: () -> Unit
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val userGtaDataPath = userGtaDataDir.absolutePath
+
+    var archiveUrl by remember { mutableStateOf("") }
+    var transferProgress by remember { mutableStateOf(DataTransferProgress()) }
+    var activeTransferJob by remember { mutableStateOf<Job?>(null) }
+    var rwMountStatus by remember { mutableStateOf("") }
+    val localZipDetected = remember(diagJson, transferProgress.phase) {
+        GtaDataManager.findLocalBundledZip(userGtaDataDir)
+    }
+
+    val zipPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null && !transferProgress.isRunning) {
+            activeTransferJob = scope.launch {
+                val res = GtaDataManager.importAndExtractUri(context, uri, userGtaDataDir) { prog ->
+                    transferProgress = prog
+                }
+                if (res.isSuccess) {
+                    onRefresh()
+                }
+            }
+        }
+    }
     val obj = remember(diagJson) { runCatching { JSONObject(diagJson) }.getOrNull() }
     val mtaVer = obj?.optString("mta_version", "inconnu") ?: "erreur"
     val arch = obj?.optString("target_arch", "inconnu") ?: "inconnu"
@@ -254,6 +308,151 @@ private fun MtaPortDiagnosticScreen(
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF334155))
                 ) {
                     Text("Tester les prototypes UI mobiles (découplés)", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
+            }
+
+            // Carte données locales GTA:SA (extraction ZIP, téléchargement auto configurable, lancement RenderWare 3D)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xCC111827), RoundedCornerShape(12.dp))
+                    .border(
+                        1.dp,
+                        if (userDataReady) Color(0xFF22C55E) else Color(0xFFF59E0B),
+                        RoundedCornerShape(12.dp)
+                    )
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Moteur RenderWare 3D OpenGL ES 3.0 & Extraction / Téléchargement Auto des données utilisateur",
+                    color = if (userDataReady) Color(0xFF4ADE80) else Color(0xFFFBBF24),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        enabled = !transferProgress.isRunning,
+                        onClick = { zipPickerLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*")) },
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF6366F1))
+                    ) {
+                        Text("Importer & extraire files.zip", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                    }
+                    if (localZipDetected != null) {
+                        Button(
+                            enabled = !transferProgress.isRunning,
+                            onClick = {
+                                activeTransferJob = scope.launch {
+                                    val res = GtaDataManager.extractLocalZipFile(localZipDetected, userGtaDataDir) { prog ->
+                                        transferProgress = prog
+                                    }
+                                    if (res.isSuccess) onRefresh()
+                                }
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF14B8A6))
+                        ) {
+                            Text("Extraire ${localZipDetected.name} détecté", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                        }
+                    }
+                    Button(
+                        enabled = userDataReady && !transferProgress.isRunning,
+                        onClick = {
+                            scope.launch {
+                                rwMountStatus = "Montage des archives IMG/IDE/IPL/TexDB..."
+                                val mounted = withContext(Dispatchers.IO) {
+                                    MtaNativeBridge.nativeRwMountUserData(userGtaDataDir.absolutePath)
+                                }
+                                if (mounted) {
+                                    rwMountStatus = ""
+                                    onOpenRenderWareWorld()
+                                } else {
+                                    rwMountStatus = "Échec montage RenderWare : vérifiez data/gta.dat et texdb/gta3.img."
+                                }
+                            }
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (userDataReady) Color(0xFF22C55E) else Color(0xFF475569)
+                        )
+                    ) {
+                        Text("Ouvrir le monde 3D RenderWare", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                    }
+                }
+
+                // Téléchargement auto + extraction depuis une URL utilisateur / serveur LAN
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = archiveUrl,
+                        onValueChange = { archiveUrl = it },
+                        label = { Text("URL archive .zip (ex: http://IP_PC:8080/files.zip ou serveur)", fontSize = 10.sp) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (!transferProgress.isRunning) {
+                        Button(
+                            enabled = archiveUrl.isNotBlank(),
+                            onClick = {
+                                activeTransferJob = scope.launch {
+                                    val res = GtaDataManager.downloadAndExtractArchive(archiveUrl, userGtaDataDir) { prog ->
+                                        transferProgress = prog
+                                    }
+                                    if (res.isSuccess) {
+                                        onRefresh()
+                                    }
+                                }
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0EA5E9))
+                        ) {
+                            Text("Télécharger & Extraire", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                        }
+                    } else {
+                        Button(
+                            onClick = {
+                                activeTransferJob?.cancel()
+                                activeTransferJob = null
+                                transferProgress = DataTransferProgress(
+                                    phase = "ANNULE",
+                                    message = "Opération annulée par l'utilisateur."
+                                )
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444))
+                        ) {
+                            Text("Annuler", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                        }
+                    }
+                }
+
+                if (transferProgress.isRunning) {
+                    if (transferProgress.progressFraction >= 0f) {
+                        LinearProgressIndicator(
+                            progress = { transferProgress.progressFraction },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    } else {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                }
+                if (transferProgress.message.isNotBlank()) {
+                    Text(
+                        text = "[${transferProgress.phase}] ${transferProgress.message}",
+                        color = if (transferProgress.isError) Color(0xFFFCA5A5) else Color(0xFF93C5FD),
+                        fontSize = 11.sp
+                    )
+                }
+                if (rwMountStatus.isNotBlank()) {
+                    Text(text = rwMountStatus, color = Color(0xFFFDE047), fontSize = 11.sp)
                 }
             }
 

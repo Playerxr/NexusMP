@@ -11,6 +11,7 @@
 #include "mta_port/mta_client_session.hpp"
 #include "mta_port/open_bitstream.hpp"
 #include "mta_port/open_client_net.hpp"
+#include "mta_port/rw_world_streamer.hpp"
 
 #include <CElementArray.h>
 #include <CEvents.h>
@@ -34,9 +35,12 @@ extern "C" {
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace mta_port::tests {
 unsigned short StartLoopbackMtaServer();
@@ -413,6 +417,329 @@ void testAndroidGameBackendAndDiagnostics() {
     std::cout << "[INFO] MTA-Android Diagnostics JSON: " << json << "\n";
 }
 
+// --- Helpers binaires synthétiques (0 % asset Rockstar) pour tester RenderWare sous ASan/UBSan ---
+void appendU32(std::vector<uint8_t>& b, uint32_t v) {
+    b.push_back(static_cast<uint8_t>(v & 0xFFu));
+    b.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+    b.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+    b.push_back(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+}
+
+void appendU16(std::vector<uint8_t>& b, uint16_t v) {
+    b.push_back(static_cast<uint8_t>(v & 0xFFu));
+    b.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+}
+
+void appendF32(std::vector<uint8_t>& b, float f) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, sizeof(bits));
+    appendU32(b, bits);
+}
+
+std::vector<uint8_t> wrapRwChunk(uint32_t type, const std::vector<uint8_t>& payload) {
+    std::vector<uint8_t> out;
+    out.reserve(12u + payload.size());
+    appendU32(out, type);
+    appendU32(out, static_cast<uint32_t>(payload.size()));
+    appendU32(out, 0x1803FFFFu);  // RenderWare 3.6.0.3 (GTA:SA)
+    out.insert(out.end(), payload.begin(), payload.end());
+    return out;
+}
+
+std::vector<uint8_t> buildSyntheticMobileNativeDff(const std::string& texName) {
+    // FrameList (1 frame identité)
+    std::vector<uint8_t> frameStruct;
+    appendU32(frameStruct, 1u);
+    const float idRot[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    for (float r : idRot) appendF32(frameStruct, r);
+    appendF32(frameStruct, 0.0f); appendF32(frameStruct, 0.0f); appendF32(frameStruct, 0.0f);
+    appendU32(frameStruct, 0xFFFFFFFFu);  // parent = -1
+    appendU32(frameStruct, 0u);
+    auto frameList = wrapRwChunk(0x000Eu, wrapRwChunk(0x0001u, frameStruct));
+
+    // MaterialList -> Material -> Texture -> String(texName)
+    std::vector<uint8_t> texStrBytes(texName.begin(), texName.end());
+    texStrBytes.push_back(0);
+    while ((texStrBytes.size() & 3u) != 0u) texStrBytes.push_back(0);
+    auto texChunk = wrapRwChunk(0x0006u, wrapRwChunk(0x0002u, texStrBytes));
+
+    std::vector<uint8_t> matStruct;
+    appendU32(matStruct, 0u);  // flags
+    matStruct.push_back(255u); matStruct.push_back(255u); matStruct.push_back(255u); matStruct.push_back(255u);
+    appendU32(matStruct, 0u); appendU32(matStruct, 1u);  // unused, isTextured
+    appendF32(matStruct, 1.0f); appendF32(matStruct, 1.0f); appendF32(matStruct, 1.0f);
+    std::vector<uint8_t> matBody = wrapRwChunk(0x0001u, matStruct);
+    matBody.insert(matBody.end(), texChunk.begin(), texChunk.end());
+    auto matChunk = wrapRwChunk(0x0007u, matBody);
+
+    std::vector<uint8_t> mlStruct;
+    appendU32(mlStruct, 1u); appendU32(mlStruct, 0xFFFFFFFFu);
+    std::vector<uint8_t> mlBody = wrapRwChunk(0x0001u, mlStruct);
+    mlBody.insert(mlBody.end(), matChunk.begin(), matChunk.end());
+    auto matList = wrapRwChunk(0x0008u, mlBody);
+
+    // Geometry Struct (Mobile Native flag 0x01000000, 2 tris, 4 verts)
+    std::vector<uint8_t> gStruct;
+    appendU32(gStruct, 0x01010037u);  // rpGEOMETRYNATIVE
+    appendU32(gStruct, 2u);
+    appendU32(gStruct, 4u);
+    appendU32(gStruct, 1u);
+    appendF32(gStruct, 0.0f); appendF32(gStruct, 0.0f); appendF32(gStruct, 0.0f); appendF32(gStruct, 2.0f);
+    appendU32(gStruct, 0u); appendU32(gStruct, 0u);
+
+    // Native Data PLG (0x0510) : 3 attribs (Pos f3, UV s16x2, Norm i8x3), stride = 20
+    std::vector<uint8_t> nd;
+    appendU32(nd, 3u);
+    // attrib 0: usage=0, dataType=0(float), norm=0, comp=3, stride=20, offset=0
+    appendU32(nd, 0u); appendU32(nd, 0u); appendU32(nd, 0u); appendU32(nd, 3u); appendU32(nd, 20u); appendU32(nd, 0u);
+    // attrib 1: usage=1(UV), dataType=3(int16), norm=0, comp=2, stride=20, offset=12
+    appendU32(nd, 1u); appendU32(nd, 3u); appendU32(nd, 0u); appendU32(nd, 2u); appendU32(nd, 20u); appendU32(nd, 12u);
+    // attrib 2: usage=2(Norm), dataType=1(int8), norm=1, comp=3, stride=20, offset=16
+    appendU32(nd, 2u); appendU32(nd, 1u); appendU32(nd, 1u); appendU32(nd, 3u); appendU32(nd, 20u); appendU32(nd, 16u);
+
+    const float vpos[4][3] = {{0, 0, 0}, {2, 0, 0}, {0, 2, 0}, {2, 2, 0}};
+    const int16_t vuv[4][2] = {{0, 0}, {512, 0}, {0, 512}, {512, 512}};
+    for (int i = 0; i < 4; ++i) {
+        appendF32(nd, vpos[i][0]); appendF32(nd, vpos[i][1]); appendF32(nd, vpos[i][2]);
+        appendU16(nd, static_cast<uint16_t>(vuv[i][0]));
+        appendU16(nd, static_cast<uint16_t>(vuv[i][1]));
+        nd.push_back(0u); nd.push_back(0u); nd.push_back(127u); nd.push_back(0u);
+    }
+
+    // BinMesh PLG (0x050E) : flags=1 (tristrip), 1 split, 4 uint16 indices -> 2 triangles
+    std::vector<uint8_t> bm;
+    appendU32(bm, 1u); appendU32(bm, 1u); appendU32(bm, 4u);
+    appendU32(bm, 4u); appendU32(bm, 0u);
+    appendU16(bm, 0u); appendU16(bm, 1u); appendU16(bm, 2u); appendU16(bm, 3u);
+
+    std::vector<uint8_t> extBody = wrapRwChunk(0x050Eu, bm);
+    auto ndChunk = wrapRwChunk(0x0510u, nd);
+    extBody.insert(extBody.end(), ndChunk.begin(), ndChunk.end());
+
+    std::vector<uint8_t> gBody = wrapRwChunk(0x0001u, gStruct);
+    gBody.insert(gBody.end(), matList.begin(), matList.end());
+    auto gExt = wrapRwChunk(0x0003u, extBody);
+    gBody.insert(gBody.end(), gExt.begin(), gExt.end());
+    auto geomChunk = wrapRwChunk(0x000Fu, gBody);
+
+    std::vector<uint8_t> glStruct;
+    appendU32(glStruct, 1u);
+    std::vector<uint8_t> glBody = wrapRwChunk(0x0001u, glStruct);
+    glBody.insert(glBody.end(), geomChunk.begin(), geomChunk.end());
+    auto geomList = wrapRwChunk(0x001Au, glBody);
+
+    std::vector<uint8_t> atStruct;
+    appendU32(atStruct, 0u); appendU32(atStruct, 0u); appendU32(atStruct, 5u); appendU32(atStruct, 0u);
+    auto atomic = wrapRwChunk(0x0014u, wrapRwChunk(0x0001u, atStruct));
+
+    std::vector<uint8_t> clStruct;
+    appendU32(clStruct, 1u); appendU32(clStruct, 0u); appendU32(clStruct, 0u);
+    std::vector<uint8_t> clumpBody = wrapRwChunk(0x0001u, clStruct);
+    clumpBody.insert(clumpBody.end(), frameList.begin(), frameList.end());
+    clumpBody.insert(clumpBody.end(), geomList.begin(), geomList.end());
+    clumpBody.insert(clumpBody.end(), atomic.begin(), atomic.end());
+    return wrapRwChunk(0x0010u, clumpBody);
+}
+
+std::vector<uint8_t> buildSyntheticPcDff() {
+    // Geometry Struct standard PC (3 verts, 1 tri, UV + positions)
+    std::vector<uint8_t> gStruct;
+    appendU32(gStruct, 0x00010006u);  // textured + positions, 1 tex set
+    appendU32(gStruct, 1u);           // numTris
+    appendU32(gStruct, 3u);           // numVerts
+    appendU32(gStruct, 1u);           // numMorphs
+    // UVs (3 * 8 bytes)
+    appendF32(gStruct, 0.0f); appendF32(gStruct, 0.0f);
+    appendF32(gStruct, 1.0f); appendF32(gStruct, 0.0f);
+    appendF32(gStruct, 0.5f); appendF32(gStruct, 1.0f);
+    // 1 triangle (v2, v1, matId, v3)
+    appendU16(gStruct, 1u); appendU16(gStruct, 0u); appendU16(gStruct, 0u); appendU16(gStruct, 2u);
+    // bounding sphere + hasPos=1 + hasNorm=0
+    appendF32(gStruct, 0.0f); appendF32(gStruct, 0.0f); appendF32(gStruct, 0.0f); appendF32(gStruct, 1.5f);
+    appendU32(gStruct, 1u); appendU32(gStruct, 0u);
+    // 3 vertex positions
+    appendF32(gStruct, 0.0f); appendF32(gStruct, 0.0f); appendF32(gStruct, 0.0f);
+    appendF32(gStruct, 1.0f); appendF32(gStruct, 0.0f); appendF32(gStruct, 0.0f);
+    appendF32(gStruct, 0.0f); appendF32(gStruct, 1.0f); appendF32(gStruct, 1.0f);
+
+    std::vector<uint8_t> mlStruct;
+    appendU32(mlStruct, 0u);
+    std::vector<uint8_t> gBody = wrapRwChunk(0x0001u, gStruct);
+    auto ml = wrapRwChunk(0x0008u, wrapRwChunk(0x0001u, mlStruct));
+    gBody.insert(gBody.end(), ml.begin(), ml.end());
+    auto geomChunk = wrapRwChunk(0x000Fu, gBody);
+
+    std::vector<uint8_t> glStruct;
+    appendU32(glStruct, 1u);
+    std::vector<uint8_t> glBody = wrapRwChunk(0x0001u, glStruct);
+    glBody.insert(glBody.end(), geomChunk.begin(), geomChunk.end());
+    auto geomList = wrapRwChunk(0x001Au, glBody);
+
+    std::vector<uint8_t> clStruct;
+    appendU32(clStruct, 0u); appendU32(clStruct, 0u); appendU32(clStruct, 0u);
+    std::vector<uint8_t> clumpBody = wrapRwChunk(0x0001u, clStruct);
+    clumpBody.insert(clumpBody.end(), geomList.begin(), geomList.end());
+    return wrapRwChunk(0x0010u, clumpBody);
+}
+
+void testRenderWareParsersAndStreamer() {
+    namespace fs = std::filesystem;
+    const fs::path tmpRoot = fs::temp_directory_path() / "nexus_rw_unit_test_sandbox";
+    std::error_code ec;
+    fs::remove_all(tmpRoot, ec);
+
+    const fs::path filesDir = tmpRoot / "files";
+    fs::create_directories(filesDir / "data" / "maps" / "la");
+    fs::create_directories(filesDir / "texdb" / "gta3");
+
+    // 1. data/gta.dat + handling.cfg + vehicles.ide (casse Windows mixte volontaire !)
+    {
+        std::ofstream f(filesDir / "data" / "gta.dat");
+        f << "IDE DATA\\MAPS\\LA\\LAe2.IDE\n";
+        f << "IPL DATA\\MAPS\\LA\\LAe2.IPL\n";
+    }
+    { std::ofstream f(filesDir / "data" / "handling.cfg"); f << "; synthetic\n"; }
+    {
+        std::ofstream f(filesDir / "data" / "vehicles.ide");
+        f << "cars\n411, test_pc_prop, generic, car, INFERNUS, INFERNU, null, executive, 5, 0, 0, -1, 0.7, 0.7, 0\nend\n";
+    }
+    {
+        std::ofstream f(filesDir / "data" / "maps" / "la" / "lae2.ide");
+        f << "objs\n17697, test_mobile_house, synthetic_txd, 150, 0\nend\n";
+    }
+    {
+        std::ofstream f(filesDir / "data" / "maps" / "la" / "lae2.ipl");
+        f << "inst\n411, test_pc_prop, 0, 2500.0, -1680.0, 13.5, 0.0, 0.0, 0.0, 1.0, -1\nend\n";
+    }
+
+    // 2. Archive IMG v2 (VER2) avec : Mobile Native DFF + PC DFF + Binary IPL ("bnry")
+    const auto mobDff = buildSyntheticMobileNativeDff("synthetic_wall");
+    const auto pcDff = buildSyntheticPcDff();
+    std::vector<uint8_t> binIpl;
+    binIpl.insert(binIpl.end(), {'b', 'n', 'r', 'y'});
+    appendU32(binIpl, 1u);  // numInstances
+    for (int i = 0; i < 5; ++i) appendU32(binIpl, 0u);
+    appendU32(binIpl, 76u); // instOffset
+    while (binIpl.size() < 76u) binIpl.push_back(0u);
+    // 1 instance à Grove Street (2495, -1686, 13.5)
+    appendF32(binIpl, 2495.0f); appendF32(binIpl, -1686.0f); appendF32(binIpl, 13.5f);
+    appendF32(binIpl, 0.0f); appendF32(binIpl, 0.0f); appendF32(binIpl, 0.0f); appendF32(binIpl, 1.0f);
+    appendU32(binIpl, 17697u); appendU32(binIpl, 0u); appendU32(binIpl, 0xFFFFFFFFu);
+
+    struct EntryBlob { std::string name; std::vector<uint8_t> bytes; };
+    std::vector<EntryBlob> imgBlobs = {
+        {"test_mobile_house.dff", mobDff},
+        {"test_pc_prop.dff", pcDff},
+        {"lae2_stream0.ipl", binIpl}
+    };
+    {
+        std::vector<uint8_t> imgOut;
+        imgOut.insert(imgOut.end(), {'V', 'E', 'R', '2'});
+        appendU32(imgOut, static_cast<uint32_t>(imgBlobs.size()));
+        uint32_t curSector = 1u;  // répertoire 8 + 3*32 = 104 octets -> secteur 0, données dès secteur 1
+        for (const auto& eb : imgBlobs) {
+            const uint16_t secs = static_cast<uint16_t>((eb.bytes.size() + 2047u) / 2048u);
+            appendU32(imgOut, curSector);
+            appendU16(imgOut, secs);
+            appendU16(imgOut, 0u);
+            for (std::size_t k = 0; k < 24u; ++k) {
+                imgOut.push_back(k < eb.name.size() ? static_cast<uint8_t>(eb.name[k]) : 0u);
+            }
+            curSector += secs;
+        }
+        imgOut.resize(2048u, 0u);
+        for (const auto& eb : imgBlobs) {
+            imgOut.insert(imgOut.end(), eb.bytes.begin(), eb.bytes.end());
+            const std::size_t pad = (2048u - (imgOut.size() % 2048u)) % 2048u;
+            imgOut.insert(imgOut.end(), pad, 0u);
+        }
+        std::ofstream f(filesDir / "texdb" / "gta3.img", std::ios::binary);
+        f.write(reinterpret_cast<const char*>(imgOut.data()), static_cast<std::streamsize>(imgOut.size()));
+    }
+
+    // 3. Mobile TexDB : tex1 brute DXT1 rouge (4x4), tex2 RLE DXT1 verte (8x8), tex3 alias affiliate=compressed_rle
+    {
+        std::vector<uint8_t> dat;
+        const uint32_t off1 = 0u;
+        // tex1: 4x4 DXT1 RGB (0x83F0), comp=0, rouge pur RGB565=0xF800
+        appendU32(dat, 0x83F00001u);
+        appendU32(dat, (4u << 16u) | 4u);
+        appendU32(dat, 12u);  // 4 (marker) + 8 (1 bloc DXT1)
+        appendU32(dat, 0u);   // non compressé
+        appendU16(dat, 0xF800u); appendU16(dat, 0xF800u); appendU32(dat, 0u);
+
+        const uint32_t off2 = static_cast<uint32_t>(dat.size());
+        // tex2: 8x8 DXT1 RGB (0x83F0), comp=1 (RLE marker=0x01), 4 blocs verts RGB565=0x07E0 compressés en 1 run!
+        appendU32(dat, 0x83F00002u);
+        appendU32(dat, (8u << 16u) | 8u);
+        appendU32(dat, 4u + 2u + 8u);  // marker(4) + [0x01, 0x04, 8-byte green block]
+        appendU32(dat, 1u);            // RLE marker = 1
+        dat.push_back(0x01u);
+        dat.push_back(0x04u);          // répéter 4 fois (= 8x8)
+        appendU16(dat, 0x07E0u); appendU16(dat, 0x07E0u); appendU32(dat, 0u);
+
+        std::ofstream datFs(filesDir / "texdb" / "gta3" / "gta3.dxt.dat", std::ios::binary);
+        datFs.write(reinterpret_cast<const char*>(dat.data()), static_cast<std::streamsize>(dat.size()));
+
+        std::vector<uint8_t> toc;
+        appendU32(toc, static_cast<uint32_t>(dat.size())); // line 0: cat=0
+        appendU32(toc, off1);                              // line 1: real_brick
+        appendU32(toc, off2);                              // line 2: compressed_rle
+        appendU32(toc, 0xFFFFFFFFu);                       // line 3: synthetic_wall (affiliate)
+        std::ofstream tocFs(filesDir / "texdb" / "gta3" / "gta3.dxt.toc", std::ios::binary);
+        tocFs.write(reinterpret_cast<const char*>(toc.data()), static_cast<std::streamsize>(toc.size()));
+
+        std::ofstream txtFs(filesDir / "texdb" / "gta3" / "gta3.txt");
+        txtFs << "cat=0 name=Default\n";
+        txtFs << "\"real_brick\" width=4 height=4\n";
+        txtFs << "\"compressed_rle\" width=8 height=8\n";
+        txtFs << "\"synthetic_wall\" \"affiliate=compressed_rle\"\n";
+    }
+
+    // 4. Vérifications complètes du streamer RenderWare & du scanner Android
+    mta_port::game_android::MtaAndroidGameBackend backend;
+    const auto scan = backend.scanUserGameDataDir(tmpRoot.string());
+    check(scan.readyForRenderWareLoader && scan.hasGtaDat && scan.hasGta3Img,
+          "MtaAndroidGameBackend auto-detects extracted files/ subdir & texdb/gta3.img");
+
+    mta_port::rw::RwWorldStreamer streamer;
+    check(streamer.mountUserDataDir(tmpRoot.string()),
+          "RwWorldStreamer mounts synthetic Mobile GTA:SA dir (case-insensitive paths)");
+    const auto st = streamer.stats();
+    check(st.isMobileLayout && st.imgArchivesLoaded == 1u && st.totalImgEntries == 3u &&
+              st.binaryIplFilesLoaded == 1u && st.totalMapInstances == 2u,
+          "RwWorldStreamer indexed IMG v2, IDE, text IPL & binary bnry IPL");
+
+    const auto near = streamer.queryNearbyInstances(2495.0f, -1686.0f, 13.5f, 30.0f, 16u);
+    check(near.size() == 2u && near[0]->modelNameLower == "test_mobile_house",
+          "RwWorldStreamer spatial query returns nearest Grove Street binary IPL object first");
+
+    auto mobMesh = streamer.loadModelMesh("test_mobile_house");
+    check(mobMesh != nullptr && mobMesh->isMobileNative &&
+              mobMesh->vertices.size() == 4u && mobMesh->totalTriangleCount() == 2u &&
+              mobMesh->subMeshes[0].textureNameLower == "synthetic_wall" &&
+              std::fabs(mobMesh->vertices[3].u - 1.0f) < 1e-4f,
+          "DffParser decoded Mobile OpenGL ES Native DFF (0x0510 + uint16 0x050E tristrip + /512 UV)");
+
+    auto pcMesh = streamer.loadModelMesh("test_pc_prop");
+    check(pcMesh != nullptr && !pcMesh->isMobileNative &&
+              pcMesh->vertices.size() == 3u && pcMesh->totalTriangleCount() == 1u,
+          "DffParser decoded standard PC Geometry DFF cleanly");
+
+    auto texRed = streamer.loadTextureRgba("real_brick");
+    check(texRed != nullptr && texRed->width == 4u && texRed->height == 4u &&
+              texRed->rgba[0] == 255u && texRed->rgba[1] == 0u && texRed->rgba[2] == 0u,
+          "MobileTexDb decoded raw DXT1 texture to exact RGBA8888 red");
+
+    auto texAffGreen = streamer.loadTextureRgba("synthetic_wall");
+    check(texAffGreen != nullptr && texAffGreen->width == 8u && texAffGreen->height == 8u &&
+              texAffGreen->rgba[0] == 0u && texAffGreen->rgba[1] == 255u && texAffGreen->rgba[2] == 0u,
+          "MobileTexDb resolved 'affiliate=' alias + War Drum block-RLE + DXT1 to exact RGBA8888 green");
+
+    streamer.unmount();
+    fs::remove_all(tmpRoot, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -426,6 +753,7 @@ int main() {
     testClientLogicEventsElementsAndLua51();
     testRealMtaProtocolHandshakeE2E();
     testAndroidGameBackendAndDiagnostics();
+    testRenderWareParsersAndStreamer();
 
     std::cout << "=== Résultat mta_port_tests : " << (gTestsRun - gTestsFailed)
               << "/" << gTestsRun << " réussis ===\n";

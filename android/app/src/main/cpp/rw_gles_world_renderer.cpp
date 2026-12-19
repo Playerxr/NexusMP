@@ -1,0 +1,666 @@
+/*****************************************************************************
+ *  libmta_android_core.so — Implémentation du moteur OpenGL ES 3.0 RenderWare
+ *  Licence : GNU GPLv3
+ *****************************************************************************/
+#include "rw_gles_world_renderer.hpp"
+
+#include <android/log.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <sstream>
+
+#define RW_GL_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "MTA-RW-GLES3", __VA_ARGS__)
+#define RW_GL_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "MTA-RW-GLES3", __VA_ARGS__)
+
+namespace mta_port::android_gl {
+
+namespace {
+
+constexpr float kPi = 3.14159265358979323846f;
+constexpr float kDegToRad = kPi / 180.0f;
+constexpr std::size_t kMaxGpuMeshes = 256u;
+constexpr std::size_t kMaxGpuTextures = 384u;
+
+const char* kVertShaderSrc = R"(#version 300 es
+precision highp float;
+
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNorm;
+layout(location = 2) in vec2 aUv;
+layout(location = 3) in vec4 aColor;
+
+uniform mat4 uMvp;
+uniform mat4 uModel;
+
+out vec2 vUv;
+out vec3 vWorldPos;
+out vec3 vWorldNorm;
+out vec4 vColor;
+
+void main() {
+    vec4 worldPos = uModel * vec4(aPos, 1.0);
+    vWorldPos = worldPos.xyz;
+    vWorldNorm = normalize(mat3(uModel) * aNorm);
+    vUv = aUv;
+    vColor = aColor;
+    gl_Position = uMvp * vec4(aPos, 1.0);
+}
+)";
+
+const char* kFragShaderSrc = R"(#version 300 es
+precision mediump float;
+
+in vec2 vUv;
+in vec3 vWorldPos;
+in vec3 vWorldNorm;
+in vec4 vColor;
+
+uniform sampler2D uTex;
+uniform vec4 uDiffuse;
+uniform vec3 uCamPos;
+
+out vec4 fragColor;
+
+void main() {
+    vec4 texSample = texture(uTex, vUv);
+    float alpha = texSample.a * uDiffuse.a * vColor.a;
+    if (alpha < 0.15) {
+        discard;
+    }
+
+    // Lumière solaire douce + couleur pré-éclairée RenderWare (jour)
+    vec3 sunDir = normalize(vec3(0.45, -0.35, 0.82));
+    float ndl = max(dot(normalize(vWorldNorm), sunDir), 0.0);
+    float light = 0.62 + 0.38 * ndl;
+
+    vec3 prelit = mix(vec3(1.0), vColor.rgb, 0.45);
+    vec3 baseRgb = texSample.rgb * uDiffuse.rgb * prelit * light;
+
+    // Brouillard atmosphérique chaud façon Los Santos
+    float dist = length(vWorldPos - uCamPos);
+    float fogFactor = clamp((dist - 85.0) / 150.0, 0.0, 0.88);
+    vec3 skyFog = vec3(0.56, 0.73, 0.90);
+    vec3 finalRgb = mix(baseRgb, skyFog, fogFactor);
+
+    fragColor = vec4(finalRgb, alpha);
+}
+)";
+
+GLuint compileShader(GLenum type, const char* src) {
+    GLuint s = glCreateShader(type);
+    if (!s) return 0;
+    glShaderSource(s, 1, &src, nullptr);
+    glCompileShader(s);
+    GLint ok = 0;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char logBuf[512]{};
+        glGetShaderInfoLog(s, sizeof(logBuf), nullptr, logBuf);
+        RW_GL_LOGE("Shader compile error: %s", logBuf);
+        glDeleteShader(s);
+        return 0;
+    }
+    return s;
+}
+
+using Mat4 = std::array<float, 16>;
+
+Mat4 mulMat4(const Mat4& a, const Mat4& b) {
+    Mat4 r{};
+    for (int col = 0; col < 4; ++col) {
+        for (int row = 0; row < 4; ++row) {
+            r[col * 4 + row] =
+                a[0 * 4 + row] * b[col * 4 + 0] +
+                a[1 * 4 + row] * b[col * 4 + 1] +
+                a[2 * 4 + row] * b[col * 4 + 2] +
+                a[3 * 4 + row] * b[col * 4 + 3];
+        }
+    }
+    return r;
+}
+
+Mat4 perspectiveMat4(float fovYDeg, float aspect, float zNear, float zFar) {
+    const float f = 1.0f / std::tan(fovYDeg * kDegToRad * 0.5f);
+    Mat4 m{};
+    m[0] = f / std::max(0.1f, aspect);
+    m[5] = f;
+    m[10] = (zFar + zNear) / (zNear - zFar);
+    m[11] = -1.0f;
+    m[14] = (2.0f * zFar * zNear) / (zNear - zFar);
+    return m;
+}
+
+Mat4 lookAtZUp(
+    float ex, float ey, float ez,
+    float tx, float ty, float tz) {
+    float fx = tx - ex, fy = ty - ey, fz = tz - ez;
+    const float fl = std::sqrt(fx * fx + fy * fy + fz * fz);
+    if (fl > 1e-5f) { fx /= fl; fy /= fl; fz /= fl; }
+
+    // up = (0, 0, 1) dans le repère San Andreas Z-up
+    float sx = fy * 1.0f - fz * 0.0f;
+    float sy = fz * 0.0f - fx * 1.0f;
+    float sz = fx * 0.0f - fy * 0.0f;
+    const float sl = std::sqrt(sx * sx + sy * sy + sz * sz);
+    if (sl > 1e-5f) { sx /= sl; sy /= sl; sz /= sl; }
+
+    const float ux = sy * fz - sz * fy;
+    const float uy = sz * fx - sx * fz;
+    const float uz = sx * fy - sy * fx;
+
+    Mat4 m{};
+    m[0] = sx;  m[4] = sy;  m[8]  = sz;  m[12] = -(sx * ex + sy * ey + sz * ez);
+    m[1] = ux;  m[5] = uy;  m[9]  = uz;  m[13] = -(ux * ex + uy * ey + uz * ez);
+    m[2] = -fx; m[6] = -fy; m[10] = -fz; m[14] =  (fx * ex + fy * ey + fz * ez);
+    m[3] = 0.0f; m[7] = 0.0f; m[11] = 0.0f; m[15] = 1.0f;
+    return m;
+}
+
+// Construit la matrice modèle 4x4 depuis un placement IPL GTA:SA.
+// Dans les IPL GTA:SA, le quaternion stocké est conjugué (-qx, -qy, -qz, qw).
+Mat4 buildInstanceModelMatrix(const mta_port::rw::RwMapInstance& inst) {
+    float qx = -inst.rotX;
+    float qy = -inst.rotY;
+    float qz = -inst.rotZ;
+    float qw = inst.rotW;
+    const float qlen = std::sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+    if (qlen > 1e-5f) {
+        qx /= qlen; qy /= qlen; qz /= qlen; qw /= qlen;
+    } else {
+        qx = qy = qz = 0.0f; qw = 1.0f;
+    }
+
+    const float xx = qx * qx, yy = qy * qy, zz = qz * qz;
+    const float xy = qx * qy, xz = qx * qz, yz = qy * qz;
+    const float wx = qw * qx, wy = qw * qy, wz = qw * qz;
+
+    Mat4 m{};
+    m[0]  = 1.0f - 2.0f * (yy + zz);
+    m[1]  = 2.0f * (xy + wz);
+    m[2]  = 2.0f * (xz - wy);
+    m[3]  = 0.0f;
+
+    m[4]  = 2.0f * (xy - wz);
+    m[5]  = 1.0f - 2.0f * (xx + zz);
+    m[6]  = 2.0f * (yz + wx);
+    m[7]  = 0.0f;
+
+    m[8]  = 2.0f * (xz + wy);
+    m[9]  = 2.0f * (yz - wx);
+    m[10] = 1.0f - 2.0f * (xx + yy);
+    m[11] = 0.0f;
+
+    m[12] = inst.posX;
+    m[13] = inst.posY;
+    m[14] = inst.posZ;
+    m[15] = 1.0f;
+    return m;
+}
+
+double nowSeconds() {
+    using clock = std::chrono::steady_clock;
+    return std::chrono::duration<double>(clock::now().time_since_epoch()).count();
+}
+
+}  // namespace
+
+RwGlesWorldRenderer::~RwGlesWorldRenderer() {
+    unmount();
+}
+
+bool RwGlesWorldRenderer::mountUserDataDir(const std::string& userDir) {
+    const bool ok = m_streamer.mountUserDataDir(userDir);
+    std::lock_guard<std::mutex> lock(m_stateMutex);
+    m_forceRequery = true;
+    m_pendingGlReset = true;
+    m_visibleInstances.clear();
+    RW_GL_LOGI("mountUserDataDir('%s') -> %s | %s",
+               userDir.c_str(), ok ? "OK" : "FAIL", m_streamer.buildStatsJson().c_str());
+    return ok;
+}
+
+void RwGlesWorldRenderer::unmount() {
+    m_streamer.unmount();
+    std::lock_guard<std::mutex> lock(m_stateMutex);
+    m_visibleInstances.clear();
+    m_forceRequery = true;
+    m_pendingGlReset = true;
+}
+
+bool RwGlesWorldRenderer::initShaders() {
+    if (m_program) {
+        glDeleteProgram(m_program);
+        m_program = 0;
+    }
+    GLuint vs = compileShader(GL_VERTEX_SHADER, kVertShaderSrc);
+    GLuint fs = compileShader(GL_FRAGMENT_SHADER, kFragShaderSrc);
+    if (!vs || !fs) {
+        if (vs) glDeleteShader(vs);
+        if (fs) glDeleteShader(fs);
+        return false;
+    }
+
+    m_program = glCreateProgram();
+    glAttachShader(m_program, vs);
+    glAttachShader(m_program, fs);
+    glLinkProgram(m_program);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+
+    GLint linked = 0;
+    glGetProgramiv(m_program, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        char logBuf[512]{};
+        glGetProgramInfoLog(m_program, sizeof(logBuf), nullptr, logBuf);
+        RW_GL_LOGE("Program link error: %s", logBuf);
+        glDeleteProgram(m_program);
+        m_program = 0;
+        return false;
+    }
+
+    m_uMvpLoc = glGetUniformLocation(m_program, "uMvp");
+    m_uModelLoc = glGetUniformLocation(m_program, "uModel");
+    m_uDiffuseLoc = glGetUniformLocation(m_program, "uDiffuse");
+    m_uTexLoc = glGetUniformLocation(m_program, "uTex");
+    m_uCamPosLoc = glGetUniformLocation(m_program, "uCamPos");
+    return true;
+}
+
+void RwGlesWorldRenderer::ensureFallbackWhiteTexture() {
+    if (m_whiteTex != 0) return;
+    glGenTextures(1, &m_whiteTex);
+    glBindTexture(GL_TEXTURE_2D, m_whiteTex);
+    const uint8_t white[4] = {220, 224, 230, 255};
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
+}
+
+void RwGlesWorldRenderer::releaseGlResources() {
+    for (auto& [k, gm] : m_gpuMeshes) {
+        if (gm.vbo) glDeleteBuffers(1, &gm.vbo);
+        for (auto& sm : gm.subMeshes) {
+            if (sm.ibo) glDeleteBuffers(1, &sm.ibo);
+        }
+    }
+    m_gpuMeshes.clear();
+
+    for (auto& [k, tid] : m_gpuTextures) {
+        if (tid && tid != m_whiteTex) {
+            glDeleteTextures(1, &tid);
+        }
+    }
+    m_gpuTextures.clear();
+
+    if (m_whiteTex) {
+        glDeleteTextures(1, &m_whiteTex);
+        m_whiteTex = 0;
+    }
+    if (m_program) {
+        glDeleteProgram(m_program);
+        m_program = 0;
+    }
+    m_glInitialized = false;
+}
+
+void RwGlesWorldRenderer::onSurfaceCreated() {
+    // Un nouveau contexte EGL invalide tous les anciens IDs OpenGL
+    m_gpuMeshes.clear();
+    m_gpuTextures.clear();
+    m_whiteTex = 0;
+    m_program = 0;
+
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    glDisable(GL_CULL_FACE);  // Certains murs/clôtures GTA:SA sont simple-face inversés
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+    m_glInitialized = initShaders();
+    ensureFallbackWhiteTexture();
+    m_lastFrameTimeSec = nowSeconds();
+    RW_GL_LOGI("OpenGL ES 3.0 surface initialized (shaders=%s)", m_glInitialized ? "OK" : "FAIL");
+}
+
+void RwGlesWorldRenderer::onSurfaceChanged(int width, int height) {
+    m_viewportW = std::max(1, width);
+    m_viewportH = std::max(1, height);
+    glViewport(0, 0, m_viewportW, m_viewportH);
+}
+
+void RwGlesWorldRenderer::setMoveInput(float strafeX, float forwardY, float verticalZ) {
+    std::lock_guard<std::mutex> lock(m_stateMutex);
+    m_moveStrafe = std::clamp(strafeX, -1.0f, 1.0f);
+    m_moveForward = std::clamp(forwardY, -1.0f, 1.0f);
+    m_moveVertical = std::clamp(verticalZ, -1.0f, 1.0f);
+}
+
+void RwGlesWorldRenderer::addLookDelta(float deltaYawDeg, float deltaPitchDeg) {
+    std::lock_guard<std::mutex> lock(m_stateMutex);
+    m_yawDeg += deltaYawDeg;
+    if (m_yawDeg > 360.0f) m_yawDeg -= 360.0f;
+    if (m_yawDeg < -360.0f) m_yawDeg += 360.0f;
+    m_pitchDeg = std::clamp(m_pitchDeg + deltaPitchDeg, -80.0f, 80.0f);
+}
+
+void RwGlesWorldRenderer::teleportTo(float x, float y, float z, float yawDeg) {
+    std::lock_guard<std::mutex> lock(m_stateMutex);
+    m_camX = x;
+    m_camY = y;
+    m_camZ = z;
+    m_yawDeg = yawDeg;
+    m_pitchDeg = -8.0f;
+    m_forceRequery = true;
+}
+
+void RwGlesWorldRenderer::getCameraPosition(float& outX, float& outY, float& outZ) const {
+    std::lock_guard<std::mutex> lock(m_stateMutex);
+    outX = m_camX;
+    outY = m_camY;
+    outZ = m_camZ;
+}
+
+void RwGlesWorldRenderer::refreshVisibleInstancesIfNeeded() {
+    float cx = 0.0f, cy = 0.0f, cz = 0.0f;
+    bool needQuery = false;
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        cx = m_camX; cy = m_camY; cz = m_camZ;
+        const float dx = cx - m_lastQueryX;
+        const float dy = cy - m_lastQueryY;
+        const float dz = cz - m_lastQueryZ;
+        needQuery = m_forceRequery || (dx * dx + dy * dy + dz * dz > 64.0f);
+    }
+    if (!needQuery || !m_streamer.isMounted()) {
+        return;
+    }
+
+    const auto ptrs = m_streamer.queryNearbyInstances(cx, cy, cz, 155.0f, 110u);
+    std::vector<mta_port::rw::RwMapInstance> copies;
+    copies.reserve(ptrs.size());
+    for (const auto* p : ptrs) {
+        if (p) copies.push_back(*p);
+    }
+
+    std::lock_guard<std::mutex> lock(m_stateMutex);
+    m_visibleInstances = std::move(copies);
+    m_lastQueryX = cx;
+    m_lastQueryY = cy;
+    m_lastQueryZ = cz;
+    m_forceRequery = false;
+}
+
+RwGlesWorldRenderer::GpuMesh* RwGlesWorldRenderer::getOrUploadGpuMesh(
+    const std::string& modelNameLower,
+    int& uploadBudget) {
+    const auto it = m_gpuMeshes.find(modelNameLower);
+    if (it != m_gpuMeshes.end()) {
+        return it->second.valid ? &it->second : nullptr;
+    }
+    if (uploadBudget <= 0) {
+        return nullptr;
+    }
+    --uploadBudget;
+
+    if (m_gpuMeshes.size() >= kMaxGpuMeshes) {
+        for (auto& [k, gm] : m_gpuMeshes) {
+            if (gm.vbo) glDeleteBuffers(1, &gm.vbo);
+            for (auto& sm : gm.subMeshes) {
+                if (sm.ibo) glDeleteBuffers(1, &sm.ibo);
+            }
+        }
+        m_gpuMeshes.clear();
+    }
+
+    auto cpuMesh = m_streamer.loadModelMesh(modelNameLower);
+    GpuMesh gm{};
+    if (!cpuMesh || cpuMesh->vertices.empty() || cpuMesh->subMeshes.empty()) {
+        m_gpuMeshes[modelNameLower] = std::move(gm);
+        return nullptr;
+    }
+
+    glGenBuffers(1, &gm.vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, gm.vbo);
+    glBufferData(
+        GL_ARRAY_BUFFER,
+        static_cast<GLsizeiptr>(cpuMesh->vertices.size() * sizeof(mta_port::rw::RwVertex)),
+        cpuMesh->vertices.data(),
+        GL_STATIC_DRAW);
+
+    for (const auto& sm : cpuMesh->subMeshes) {
+        if (sm.indices.empty()) continue;
+        GpuSubMesh gsm{};
+        gsm.indexCount = static_cast<GLsizei>(sm.indices.size());
+        gsm.textureNameLower = sm.textureNameLower;
+        for (int c = 0; c < 4; ++c) {
+            gsm.diffuse[c] = static_cast<float>(sm.diffuse[c]) / 255.0f;
+        }
+        glGenBuffers(1, &gsm.ibo);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gsm.ibo);
+        glBufferData(
+            GL_ELEMENT_ARRAY_BUFFER,
+            static_cast<GLsizeiptr>(sm.indices.size() * sizeof(uint32_t)),
+            sm.indices.data(),
+            GL_STATIC_DRAW);
+        gm.subMeshes.push_back(std::move(gsm));
+    }
+
+    gm.valid = (gm.vbo != 0 && !gm.subMeshes.empty());
+    const auto inserted = m_gpuMeshes.emplace(modelNameLower, std::move(gm));
+    return inserted.first->second.valid ? &inserted.first->second : nullptr;
+}
+
+GLuint RwGlesWorldRenderer::getOrUploadGpuTexture(
+    const std::string& texNameLower,
+    const std::string& txdHintLower,
+    int& texBudget) {
+    if (texNameLower.empty()) {
+        return m_whiteTex;
+    }
+    const auto it = m_gpuTextures.find(texNameLower);
+    if (it != m_gpuTextures.end()) {
+        return it->second ? it->second : m_whiteTex;
+    }
+    if (texBudget <= 0) {
+        return m_whiteTex;
+    }
+    --texBudget;
+
+    if (m_gpuTextures.size() >= kMaxGpuTextures) {
+        for (auto& [k, tid] : m_gpuTextures) {
+            if (tid && tid != m_whiteTex) glDeleteTextures(1, &tid);
+        }
+        m_gpuTextures.clear();
+    }
+
+    auto cpuTex = m_streamer.loadTextureRgba(texNameLower, txdHintLower);
+    if (!cpuTex || cpuTex->rgba.empty() || cpuTex->width == 0 || cpuTex->height == 0) {
+        m_gpuTextures[texNameLower] = 0;
+        return m_whiteTex;
+    }
+
+    GLuint tid = 0;
+    glGenTextures(1, &tid);
+    glBindTexture(GL_TEXTURE_2D, tid);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    glTexImage2D(
+        GL_TEXTURE_2D, 0, GL_RGBA,
+        static_cast<GLsizei>(cpuTex->width),
+        static_cast<GLsizei>(cpuTex->height),
+        0, GL_RGBA, GL_UNSIGNED_BYTE,
+        cpuTex->rgba.data());
+    glGenerateMipmap(GL_TEXTURE_2D);
+
+    m_gpuTextures[texNameLower] = tid;
+    return tid;
+}
+
+void RwGlesWorldRenderer::onDrawFrame() {
+    if (!m_glInitialized || !m_program) {
+        return;
+    }
+
+    const double tNow = nowSeconds();
+    const float dt = std::clamp(static_cast<float>(tNow - m_lastFrameTimeSec), 0.001f, 0.1f);
+    m_lastFrameTimeSec = tNow;
+
+    bool doReset = false;
+    float cx = 0.0f, cy = 0.0f, cz = 0.0f, yaw = 0.0f, pitch = 0.0f;
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        doReset = m_pendingGlReset;
+        m_pendingGlReset = false;
+
+        const float yawRad = m_yawDeg * kDegToRad;
+        const float pitchRad = m_pitchDeg * kDegToRad;
+        const float fwdX = std::cos(yawRad) * std::cos(pitchRad);
+        const float fwdY = std::sin(yawRad) * std::cos(pitchRad);
+        const float rightX = std::sin(yawRad);
+        const float rightY = -std::cos(yawRad);
+
+        const float moveSpeed = 24.0f;
+        m_camX += (fwdX * m_moveForward + rightX * m_moveStrafe) * moveSpeed * dt;
+        m_camY += (fwdY * m_moveForward + rightY * m_moveStrafe) * moveSpeed * dt;
+        m_camZ += m_moveVertical * 14.0f * dt;
+
+        cx = m_camX; cy = m_camY; cz = m_camZ;
+        yaw = m_yawDeg; pitch = m_pitchDeg;
+    }
+
+    if (doReset) {
+        for (auto& [k, gm] : m_gpuMeshes) {
+            if (gm.vbo) glDeleteBuffers(1, &gm.vbo);
+            for (auto& sm : gm.subMeshes) {
+                if (sm.ibo) glDeleteBuffers(1, &sm.ibo);
+            }
+        }
+        m_gpuMeshes.clear();
+        for (auto& [k, tid] : m_gpuTextures) {
+            if (tid && tid != m_whiteTex) glDeleteTextures(1, &tid);
+        }
+        m_gpuTextures.clear();
+    }
+
+    // Ciel Los Santos propre (aucun cube fictif si aucun jeu utilisateur n'est monté)
+    glClearColor(0.46f, 0.67f, 0.89f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    if (!m_streamer.isMounted()) {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        m_lastDrawCalls = 0;
+        m_lastTrianglesRendered = 0;
+        m_lastInstancesVisible = 0;
+        return;
+    }
+
+    refreshVisibleInstancesIfNeeded();
+
+    std::vector<mta_port::rw::RwMapInstance> instances;
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        instances = m_visibleInstances;
+    }
+
+    const float yawRad = yaw * kDegToRad;
+    const float pitchRad = pitch * kDegToRad;
+    const float dirX = std::cos(yawRad) * std::cos(pitchRad);
+    const float dirY = std::sin(yawRad) * std::cos(pitchRad);
+    const float dirZ = std::sin(pitchRad);
+
+    const float aspect = static_cast<float>(m_viewportW) / static_cast<float>(std::max(1, m_viewportH));
+    const Mat4 proj = perspectiveMat4(68.0f, aspect, 0.35f, 320.0f);
+    const Mat4 view = lookAtZUp(cx, cy, cz, cx + dirX, cy + dirY, cz + dirZ);
+    const Mat4 vp = mulMat4(proj, view);
+
+    glUseProgram(m_program);
+    glUniform3f(m_uCamPosLoc, cx, cy, cz);
+    glUniform1i(m_uTexLoc, 0);
+    glActiveTexture(GL_TEXTURE0);
+
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glEnableVertexAttribArray(2);
+    glEnableVertexAttribArray(3);
+
+    int meshUploadBudget = 6;
+    int texUploadBudget = 8;
+    uint32_t drawCalls = 0;
+    uint32_t trisRendered = 0;
+
+    for (const auto& inst : instances) {
+        GpuMesh* gm = getOrUploadGpuMesh(inst.modelNameLower, meshUploadBudget);
+        if (!gm) continue;
+
+        const Mat4 model = buildInstanceModelMatrix(inst);
+        const Mat4 mvp = mulMat4(vp, model);
+        glUniformMatrix4fv(m_uModelLoc, 1, GL_FALSE, model.data());
+        glUniformMatrix4fv(m_uMvpLoc, 1, GL_FALSE, mvp.data());
+
+        glBindBuffer(GL_ARRAY_BUFFER, gm->vbo);
+        const GLsizei stride = static_cast<GLsizei>(sizeof(mta_port::rw::RwVertex));
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride,
+                              reinterpret_cast<const void*>(offsetof(mta_port::rw::RwVertex, px)));
+        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride,
+                              reinterpret_cast<const void*>(offsetof(mta_port::rw::RwVertex, nx)));
+        glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, stride,
+                              reinterpret_cast<const void*>(offsetof(mta_port::rw::RwVertex, u)));
+        glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride,
+                              reinterpret_cast<const void*>(offsetof(mta_port::rw::RwVertex, r)));
+
+        const auto* def = m_streamer.world().findModelDef(inst.modelId);
+        const std::string txdHint = def ? def->txdNameLower : "";
+
+        for (const auto& sm : gm->subMeshes) {
+            GLuint texId = getOrUploadGpuTexture(sm.textureNameLower, txdHint, texUploadBudget);
+            glBindTexture(GL_TEXTURE_2D, texId);
+            glUniform4fv(m_uDiffuseLoc, 1, sm.diffuse);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, sm.ibo);
+            glDrawElements(GL_TRIANGLES, sm.indexCount, GL_UNSIGNED_INT, nullptr);
+            ++drawCalls;
+            trisRendered += static_cast<uint32_t>(sm.indexCount / 3);
+        }
+    }
+
+    glDisableVertexAttribArray(0);
+    glDisableVertexAttribArray(1);
+    glDisableVertexAttribArray(2);
+    glDisableVertexAttribArray(3);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+
+    std::lock_guard<std::mutex> lock(m_stateMutex);
+    m_lastDrawCalls = drawCalls;
+    m_lastTrianglesRendered = trisRendered;
+    m_lastInstancesVisible = static_cast<uint32_t>(instances.size());
+}
+
+std::string RwGlesWorldRenderer::buildRendererSnapshotJson() const {
+    const std::string rwJson = m_streamer.buildStatsJson();
+    std::lock_guard<std::mutex> lock(m_stateMutex);
+    std::ostringstream os;
+    os << "{"
+       << "\"cam_x\":" << m_camX << ","
+       << "\"cam_y\":" << m_camY << ","
+       << "\"cam_z\":" << m_camZ << ","
+       << "\"yaw\":" << m_yawDeg << ","
+       << "\"pitch\":" << m_pitchDeg << ","
+       << "\"instances_visible\":" << m_lastInstancesVisible << ","
+       << "\"draw_calls\":" << m_lastDrawCalls << ","
+       << "\"triangles_rendered\":" << m_lastTrianglesRendered << ","
+       << "\"gpu_meshes\":" << m_gpuMeshes.size() << ","
+       << "\"gpu_textures\":" << m_gpuTextures.size() << ","
+       << "\"streamer\":" << rwJson
+       << "}";
+    return os.str();
+}
+
+}  // namespace mta_port::android_gl

@@ -11,6 +11,7 @@
 
 #include "mta_port/android_game_backend.hpp"
 #include "mta_port/open_bitstream.hpp"
+#include "mta_port/rw_path_util.hpp"
 
 #include <CMatrix.h>
 #include <CVector.h>
@@ -144,14 +145,16 @@ UserGameDataScan MtaAndroidGameBackend::scanUserGameDataDir(const std::string& u
     }
     scan.directoryExists = true;
 
-    auto existsAnyCase = [&](const fs::path& relA, const fs::path& relB) -> bool {
-        return fs::exists(base / relA, ec) || fs::exists(base / relB, ec);
-    };
+    const fs::path resolved = mta_port::rw::detectGtaDataRoot(base);
+    const fs::path root = resolved.empty() ? base : resolved;
+    scan.scannedPath = root.string();
 
-    scan.hasGtaDat = existsAnyCase("data/gta.dat", "gta.dat");
-    scan.hasHandlingCfg = existsAnyCase("data/handling.cfg", "handling.cfg");
-    scan.hasVehiclesIde = existsAnyCase("data/vehicles.ide", "vehicles.ide");
-    scan.hasGta3Img = existsAnyCase("models/gta3.img", "texdb/gta3/gta3.txt");
+    scan.hasGtaDat = !mta_port::rw::resolveCaseInsensitivePath(root, "data/gta.dat").empty();
+    scan.hasHandlingCfg = !mta_port::rw::resolveCaseInsensitivePath(root, "data/handling.cfg").empty();
+    scan.hasVehiclesIde = !mta_port::rw::resolveCaseInsensitivePath(root, "data/vehicles.ide").empty();
+    scan.hasGta3Img =
+        !mta_port::rw::resolveCaseInsensitivePath(root, "texdb/gta3.img").empty() ||
+        !mta_port::rw::resolveCaseInsensitivePath(root, "models/gta3.img").empty();
     scan.readyForRenderWareLoader =
         scan.hasGtaDat && scan.hasHandlingCfg && scan.hasVehiclesIde && scan.hasGta3Img;
     return scan;

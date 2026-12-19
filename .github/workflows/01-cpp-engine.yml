@@ -72,7 +72,7 @@ jobs:
           set -euo pipefail
           cmake --build build-engine --target \
             mta_bcrypt mta_tinyxml2 mta_lua51 mta_xml mta_shared_logic mta_net_open mta_open_net_so \
-            mta_game_android mta_upstream_client_base mta_client_logic mta_client_cli mta_port_tests \
+            mta_renderware mta_game_android mta_upstream_client_base mta_client_logic mta_client_cli mta_rw_probe mta_port_tests \
             lua54 nexus_core nexus_config nexus_scripting nexus_ui nexus_render nexus_net nexus_client_sim nexus_tests \
             -j"$(nproc)"
           echo "=== Vérification ABI drop-in de mta_port/net.so ==="
@@ -93,10 +93,11 @@ jobs:
           set -euo pipefail
           mkdir -p dist/cpp-engine/lib dist/cpp-engine/bin dist/cpp-engine/include
           cp build-engine/mta_port/libmta_*.a build-engine/mta_port/net.so dist/cpp-engine/lib/
-          cp build-engine/mta_port/mta_port_tests build-engine/mta_port/mta_client_cli dist/cpp-engine/bin/
+          cp build-engine/mta_port/mta_port_tests build-engine/mta_port/mta_client_cli build-engine/mta_port/mta_rw_probe dist/cpp-engine/bin/
           cp build-engine/libnexus_*.a dist/cpp-engine/lib/
           cp -r mta_port/net/include/mta_port dist/cpp-engine/include/
           cp -r mta_port/game_android/include/mta_port dist/cpp-engine/include/
+          cp -r mta_port/renderware/include/mta_port dist/cpp-engine/include/
           cp -r mta_port/client_logic/include/mta_port dist/cpp-engine/include/
           (cd dist/cpp-engine && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt)
           cat dist/cpp-engine/SHA256SUMS.txt

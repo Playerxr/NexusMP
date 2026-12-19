@@ -1,0 +1,119 @@
+/*****************************************************************************
+ *  libmta_android_core.so — Moteur de rendu OpenGL ES 3.0 RenderWare réel
+ *  Rend uniquement les véritables maillages .dff et textures .dxt/.txd
+ *  streamés depuis les fichiers légaux GTA:SA extraits par l'utilisateur.
+ *  Zéro géométrie cubique fictive / zéro ressource propriétaire embarquée.
+ *  Licence : GNU GPLv3
+ *****************************************************************************/
+#pragma once
+
+#include "mta_port/rw_world_streamer.hpp"
+
+#include <GLES3/gl3.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace mta_port::android_gl {
+
+class RwGlesWorldRenderer {
+public:
+    RwGlesWorldRenderer() = default;
+    ~RwGlesWorldRenderer();
+
+    RwGlesWorldRenderer(const RwGlesWorldRenderer&) = delete;
+    RwGlesWorldRenderer& operator=(const RwGlesWorldRenderer&) = delete;
+
+    // Monte / démonte un dossier légal GTA:SA extrait sur l'appareil Android
+    bool mountUserDataDir(const std::string& userDir);
+    void unmount();
+
+    // Cycle de vie GLSurfaceView.Renderer (thread GL)
+    void onSurfaceCreated();
+    void onSurfaceChanged(int width, int height);
+    void onDrawFrame();
+    void releaseGlResources();
+
+    // Contrôles tactiles (joystick déplacement + drag caméra + élévation)
+    void setMoveInput(float strafeX, float forwardY, float verticalZ);
+    void addLookDelta(float deltaYawDeg, float deltaPitchDeg);
+    void teleportTo(float x, float y, float z, float yawDeg = 0.0f);
+
+    // Télémétrie JSON (zone San Andreas, caméra, stats streaming GPU/RenderWare)
+    std::string buildRendererSnapshotJson() const;
+
+    // Position courante de la caméra dans le repère San Andreas (Z-up)
+    void getCameraPosition(float& outX, float& outY, float& outZ) const;
+
+private:
+    struct GpuSubMesh {
+        GLuint ibo{0};
+        GLsizei indexCount{0};
+        std::string textureNameLower;
+        float diffuse[4]{1.0f, 1.0f, 1.0f, 1.0f};
+    };
+
+    struct GpuMesh {
+        GLuint vbo{0};
+        std::vector<GpuSubMesh> subMeshes;
+        bool valid{false};
+    };
+
+    bool initShaders();
+    void ensureFallbackWhiteTexture();
+    GpuMesh* getOrUploadGpuMesh(const std::string& modelNameLower, int& uploadBudget);
+    GLuint getOrUploadGpuTexture(
+        const std::string& texNameLower,
+        const std::string& txdHintLower,
+        int& texBudget);
+    void refreshVisibleInstancesIfNeeded();
+
+    mutable std::mutex m_stateMutex;
+    mta_port::rw::RwWorldStreamer m_streamer;
+
+    // État caméra (démarre à Grove Street, Ganton, Los Santos)
+    float m_camX{2495.0f};
+    float m_camY{-1686.0f};
+    float m_camZ{17.5f};
+    float m_yawDeg{180.0f};
+    float m_pitchDeg{-8.0f};
+    float m_moveStrafe{0.0f};
+    float m_moveForward{0.0f};
+    float m_moveVertical{0.0f};
+
+    // État streaming spatial
+    float m_lastQueryX{1e9f};
+    float m_lastQueryY{1e9f};
+    float m_lastQueryZ{1e9f};
+    bool m_forceRequery{true};
+    std::vector<mta_port::rw::RwMapInstance> m_visibleInstances;
+
+    // État GLES 3.0 (accédé uniquement depuis le thread GL)
+    int m_viewportW{1280};
+    int m_viewportH{720};
+    GLuint m_program{0};
+    GLint m_uMvpLoc{-1};
+    GLint m_uModelLoc{-1};
+    GLint m_uDiffuseLoc{-1};
+    GLint m_uTexLoc{-1};
+    GLint m_uCamPosLoc{-1};
+    GLuint m_whiteTex{0};
+    bool m_glInitialized{false};
+    bool m_pendingGlReset{false};
+
+    std::unordered_map<std::string, GpuMesh> m_gpuMeshes;
+    std::unordered_map<std::string, GLuint> m_gpuTextures;
+
+    // Statistiques frame courante
+    uint32_t m_lastDrawCalls{0};
+    uint32_t m_lastTrianglesRendered{0};
+    uint32_t m_lastInstancesVisible{0};
+    double m_lastFrameTimeSec{0.0};
+};
+
+}  // namespace mta_port::android_gl
