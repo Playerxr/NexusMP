@@ -436,6 +436,14 @@ void RwGlesWorldRenderer::teleportTo(float x, float y, float z, float yawDeg) {
     m_playerHeadingDeg = yawDeg;
     m_isGrounded = false;
     m_needsGroundSnap = true;
+    m_jumpBufferSec = 0.0f;
+    m_coyoteTimerSec = 0.0f;
+    m_airTimeSec = 0.0f;
+    m_landAnimTimerSec = 0.0f;
+    m_lastSafeX = x;
+    m_lastSafeY = y;
+    m_lastSafeZ = z;
+    m_hasLastSafe = false;
     m_camSpringDist = 3.85f;
     m_camPivotZ = z + 1.50f;
     m_camSpringBlocked = false;
@@ -474,7 +482,8 @@ void RwGlesWorldRenderer::setSprinting(bool sprinting) {
 
 void RwGlesWorldRenderer::triggerJump() {
     std::lock_guard<std::mutex> lock(m_stateMutex);
-    m_jumpRequested = true;
+    // Buffer d'entrée 160 ms : évite qu'un appui juste avant l'atterrissage soit ignoré
+    m_jumpBufferSec = 0.16f;
 }
 
 void RwGlesWorldRenderer::setPlayerSkin(const std::string& skinNameLower) {
@@ -759,7 +768,7 @@ void RwGlesWorldRenderer::onDrawFrame() {
     float moveStrafe = 0.0f, moveFwd = 0.0f, moveVert = 0.0f;
     float yaw = 0.0f, pitch = 0.0f;
     bool sprinting = false;
-    bool jumpReq = false;
+    float jumpBuf = 0.0f;
     std::string playerSkin = "fam1";
     {
         std::lock_guard<std::mutex> lock(m_stateMutex);
@@ -773,8 +782,8 @@ void RwGlesWorldRenderer::onDrawFrame() {
         pitch = thirdPerson ? std::clamp(m_pitchDeg, -32.0f, 16.0f) : m_pitchDeg;
         m_pitchDeg = pitch;
         sprinting = m_isSprinting;
-        jumpReq = m_jumpRequested;
-        m_jumpRequested = false;
+        jumpBuf = m_jumpBufferSec;
+        m_jumpBufferSec = std::max(0.0f, m_jumpBufferSec - dt);
         playerSkin = m_playerSkinLower;
     }
 
@@ -825,14 +834,34 @@ void RwGlesWorldRenderer::onDrawFrame() {
     float px = 0.0f, py = 0.0f, pz = 0.0f, pHeading = 180.0f;
     float animTime = 0.0f;
     std::string activeAnim = "idle_stance";
+    bool animLoop = true;
+    bool animStripVertRoot = false;
 
     if (thirdPerson) {
+        float velZ = 0.0f;
+        bool grounded = false;
+        bool needSnap = false;
+        float coyoteSec = 0.0f;
+        float airSec = 0.0f;
+        float landAnimSec = 0.0f;
+        float safeX = 0.0f, safeY = 0.0f, safeZ = 0.0f;
+        bool hasSafe = false;
         {
             std::lock_guard<std::mutex> lock(m_stateMutex);
             px = m_playerX;
             py = m_playerY;
             pz = m_playerZ;
             pHeading = m_playerHeadingDeg;
+            velZ = m_playerVelZ;
+            grounded = m_isGrounded;
+            needSnap = m_needsGroundSnap;
+            coyoteSec = m_coyoteTimerSec;
+            airSec = m_airTimeSec;
+            landAnimSec = m_landAnimTimerSec;
+            safeX = m_lastSafeX;
+            safeY = m_lastSafeY;
+            safeZ = m_lastSafeZ;
+            hasSafe = m_hasLastSafe;
         }
 
         // Déplacement horizontal relatif à la caméra (identique à GTA San Andreas)
@@ -846,6 +875,8 @@ void RwGlesWorldRenderer::onDrawFrame() {
         const float wishMag = std::sqrt(wishX * wishX + wishY * wishY);
         const bool isMoving = (wishMag > 0.08f);
 
+        float desiredX = px;
+        float desiredY = py;
         if (isMoving) {
             wishX /= wishMag;
             wishY /= wishMag;
@@ -856,64 +887,161 @@ void RwGlesWorldRenderer::onDrawFrame() {
             pHeading += deltaAng * std::min(1.0f, 11.0f * dt);
 
             const float clampedMag = std::min(1.0f, wishMag);
-            const float speed = sprinting ? 7.6f : ((clampedMag > 0.72f) ? 5.1f : 2.35f);
-            const float stepX = wishX * speed * dt;
-            const float stepY = wishY * speed * dt;
-
-            if (!m_streamer.isHorizontalMoveBlocked(instances, px, py, pz, px + stepX, py, 0.36f)) {
-                px += stepX;
-            }
-            if (!m_streamer.isHorizontalMoveBlocked(instances, px, py, pz, px, py + stepY, 0.36f)) {
-                py += stepY;
-            }
+            const float baseSpeed = sprinting ? 7.6f : ((clampedMag > 0.72f) ? 5.1f : 2.35f);
+            // Légère réduction du contrôle aérien pour un saut crédible style GTA:SA
+            const float speed = grounded ? baseSpeed : (baseSpeed * 0.82f);
+            desiredX = px + wishX * speed * dt;
+            desiredY = py + wishY * speed * dt;
         }
 
-        // Gravité, saut et détection exacte du sol RenderWare (routes, trottoirs, escaliers)
-        float velZ = 0.0f;
-        bool grounded = false;
-        bool needSnap = false;
-        {
-            std::lock_guard<std::mutex> lock(m_stateMutex);
-            velZ = m_playerVelZ;
-            grounded = m_isGrounded;
-            needSnap = m_needsGroundSnap;
+        // Résolution de collision capsule 3D multi-niveaux (glissement murs + arêtes piliers + dépénétration)
+        // Exécutée aussi à l'arrêt pour empêcher le joueur de rester encastré dans une paroi.
+        if (!needSnap) {
+            float resolvedX = desiredX;
+            float resolvedY = desiredY;
+            m_streamer.resolveHorizontalCapsuleMove(
+                instances, px, py, pz, desiredX, desiredY, 0.38f, resolvedX, resolvedY);
+            px = resolvedX;
+            py = resolvedY;
+        } else {
+            px = desiredX;
+            py = desiredY;
         }
 
-        if (jumpReq && grounded) {
-            velZ = 6.6f;
+        // Mise à jour timers saut (coyote time 120 ms + atterrissage)
+        landAnimSec = std::max(0.0f, landAnimSec - dt);
+        if (grounded) {
+            coyoteSec = 0.12f;
+            airSec = 0.0f;
+            safeX = px;
+            safeY = py;
+            safeZ = pz;
+            hasSafe = true;
+        } else {
+            coyoteSec = std::max(0.0f, coyoteSec - dt);
+            airSec += dt;
+        }
+
+        // Déclenchement saut réactif (jump buffer + coyote time)
+        if (jumpBuf > 0.0f && coyoteSec > 0.0f && velZ <= 0.5f) {
+            velZ = 6.2f;
             grounded = false;
             needSnap = false;
+            coyoteSec = 0.0f;
+            airSec = 0.0f;
+            landAnimSec = 0.0f;
+            {
+                std::lock_guard<std::mutex> lock(m_stateMutex);
+                m_jumpBufferSec = 0.0f;
+            }
         }
 
-        float groundZ = pz;
-        const bool hasGround = m_streamer.queryGroundHeight(
-            instances, px, py, needSnap ? (pz + 2.5f) : pz, groundZ);
-
-        if (needSnap && hasGround) {
-            pz = groundZ;
-            velZ = 0.0f;
-            grounded = true;
-            needSnap = false;
-        } else if (hasGround) {
-            velZ = std::max(velZ - 18.5f * dt, -24.0f);
-            const float nextZ = pz + velZ * dt;
-            if (velZ <= 0.0f && nextZ <= groundZ + 0.08f && pz >= groundZ - 1.15f) {
+        // Gravité, collision plafond/arches et détection exacte du sol RenderWare
+        if (needSnap) {
+            float groundZ = pz;
+            if (m_streamer.queryGroundHeight(instances, px, py, pz, groundZ, 3.5f, true)) {
                 pz = groundZ;
                 velZ = 0.0f;
                 grounded = true;
+                needSnap = false;
+                safeX = px; safeY = py; safeZ = pz; hasSafe = true;
+            } else {
+                velZ = 0.0f;
+            }
+        } else if (grounded) {
+            float groundZ = pz;
+            const bool hasGround = m_streamer.queryGroundHeight(
+                instances, px, py, pz, groundZ, 0.48f, false);
+            if (hasGround && groundZ <= pz + 0.48f && groundZ >= pz - 0.42f) {
+                // Adhérence fluide aux pentes, trottoirs et escaliers (montée & descente sans faux saut)
+                pz = groundZ;
+                velZ = 0.0f;
+                grounded = true;
+            } else if (hasGround && groundZ < pz - 0.42f) {
+                // Bordure franche / chute d'un trottoir haut ou d'un toit
+                grounded = false;
+                velZ = -0.6f;
+                airSec = 0.0f;
+            } else {
+                // Tuile en cours de chargement : conserve l'altitude au sol
+                velZ = 0.0f;
+                grounded = true;
+            }
+        } else {
+            // Phase aérienne (saut ou chute) : gravité réelle + blocage plafond + atterrissage propre
+            velZ = std::max(velZ - 19.2f * dt, -26.0f);
+            float nextZ = pz + velZ * dt;
+
+            // Collision plafond / arche / balcon en montée (évite de traverser les plafonds ou monter sur les toits)
+            if (velZ > 0.0f) {
+                const float headStartZ = pz + 1.05f;
+                const float headEndZ = nextZ + 1.82f;
+                float minCeilHit = headEndZ - headStartZ;
+                bool hitCeil = false;
+                static constexpr float kHeadOffsets[3][2] = {
+                    { 0.0f,  0.0f},
+                    { 0.16f, 0.0f},
+                    {-0.16f, 0.0f}
+                };
+                for (const auto& ho : kHeadOffsets) {
+                    float hd = minCeilHit;
+                    if (m_streamer.raycastWorldSegment(
+                            instances,
+                            px + ho[0], py + ho[1], headStartZ,
+                            px + ho[0], py + ho[1], headEndZ,
+                            hd)) {
+                        if (hd < minCeilHit) {
+                            minCeilHit = hd;
+                            hitCeil = true;
+                        }
+                    }
+                }
+                if (hitCeil) {
+                    const float maxFootZ = headStartZ + minCeilHit - 1.84f;
+                    nextZ = std::min(nextZ, std::max(pz, maxFootZ));
+                    velZ = 0.0f;
+                }
+            }
+
+            // En l'air, maxStepUp réduit (0.12m) : ne téléporte jamais vers une corniche/toit au-dessus des pieds
+            float groundZ = pz;
+            const bool hasGround = m_streamer.queryGroundHeight(
+                instances, px, py, pz, groundZ, 0.12f, false);
+            if (hasGround && velZ <= 0.0f && nextZ <= groundZ + 0.06f && pz >= groundZ - 0.55f) {
+                pz = groundZ;
+                velZ = 0.0f;
+                grounded = true;
+                if (airSec > 0.22f) {
+                    landAnimSec = 0.18f;
+                }
             } else {
                 pz = nextZ;
                 grounded = false;
+                // Filet de sécurité anti-chute infinie hors map non chargée
+                if (hasSafe && (airSec > 3.5f || pz < safeZ - 40.0f)) {
+                    px = safeX;
+                    py = safeY;
+                    pz = safeZ;
+                    velZ = 0.0f;
+                    grounded = true;
+                    airSec = 0.0f;
+                }
             }
-        } else {
-            // Maintient l'altitude tant que la tuile de sol sous le joueur finit de charger
-            velZ = 0.0f;
-            grounded = true;
         }
 
-        // Sélection du clip anim/ped.ifp
+        // Sélection du clip anim/ped.ifp (clips de saut non-bouclés + root vertical maîtrisé par la physique)
         if (!grounded) {
-            activeAnim = "jump_glide";
+            animLoop = false;
+            animStripVertRoot = true;
+            if (velZ > 1.2f && airSec < 0.26f && m_streamer.pedAnimations().findAnimation("jump_launch")) {
+                activeAnim = "jump_launch";
+            } else {
+                activeAnim = "jump_glide";
+            }
+        } else if (landAnimSec > 0.0f && !isMoving && m_streamer.pedAnimations().findAnimation("jump_land")) {
+            animLoop = false;
+            animStripVertRoot = true;
+            activeAnim = "jump_land";
         } else if (!isMoving) {
             activeAnim = "idle_stance";
         } else if (sprinting) {
@@ -993,6 +1121,13 @@ void RwGlesWorldRenderer::onDrawFrame() {
             m_playerHeadingDeg = pHeading;
             m_isGrounded = grounded;
             m_needsGroundSnap = needSnap;
+            m_coyoteTimerSec = coyoteSec;
+            m_airTimeSec = airSec;
+            m_landAnimTimerSec = landAnimSec;
+            m_lastSafeX = safeX;
+            m_lastSafeY = safeY;
+            m_lastSafeZ = safeZ;
+            m_hasLastSafe = hasSafe;
             if (m_activeAnimName != activeAnim) {
                 m_activeAnimName = activeAnim;
                 m_animTimeSec = 0.0f;
@@ -1153,7 +1288,8 @@ void RwGlesWorldRenderer::onDrawFrame() {
                 if (!clip) {
                     clip = m_streamer.pedAnimations().findAnimation("idle_stance");
                 }
-                if (mta_port::rw::evaluateSkinnedMesh(*cpuPed, clip, animTime, true, m_playerSkinnedVerts) &&
+                if (mta_port::rw::evaluateSkinnedMesh(
+                        *cpuPed, clip, animTime, true, m_playerSkinnedVerts, animLoop, animStripVertRoot) &&
                     !m_playerSkinnedVerts.empty()) {
                     const std::size_t needBytes = m_playerSkinnedVerts.size() * sizeof(mta_port::rw::RwVertex);
                     if (!m_playerSkinnedVbo) {

@@ -291,7 +291,9 @@ bool evaluateSkinnedMesh(
     const IfpAnimation* clip,
     float timeSec,
     bool stripHorizontalRootMotion,
-    std::vector<RwVertex>& outVertices) {
+    std::vector<RwVertex>& outVertices,
+    bool loop,
+    bool stripVerticalRootMotion) {
     if (!baseMesh.isSkinned()) {
         return false;
     }
@@ -302,7 +304,9 @@ bool evaluateSkinnedMesh(
 
     float evalTime = 0.0f;
     if (clip && clip->durationSec > 1e-4f) {
-        evalTime = std::fmod(std::max(0.0f, timeSec), clip->durationSec);
+        const float clamped = std::max(0.0f, timeSec);
+        evalTime = loop ? std::fmod(clamped, clip->durationSec)
+                        : std::min(clamped, clip->durationSec);
     }
 
     std::vector<Mat4> localMats(frameCount);
@@ -322,7 +326,9 @@ bool evaluateSkinnedMesh(
                 float pz = skin.frames[k].restLocal[14];
                 if (hasT) {
                     if (stripHorizontalRootMotion && bid == 0) {
-                        pz += tz;
+                        if (!stripVerticalRootMotion) {
+                            pz += tz;
+                        }
                     } else {
                         px += tx;
                         py += ty;

@@ -61,6 +61,8 @@ bool evaluateSkinnedMesh(
     const IfpAnimation* clip,
     float timeSec,
     bool stripHorizontalRootMotion,
-    std::vector<RwVertex>& outVertices);
+    std::vector<RwVertex>& outVertices,
+    bool loop = true,
+    bool stripVerticalRootMotion = false);
 
 }  // namespace mta_port::rw

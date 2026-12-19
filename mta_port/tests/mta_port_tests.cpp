@@ -820,6 +820,45 @@ void testRenderWareParsersAndStreamer() {
     check(hitArm && std::fabs(camHitDist - 2.0f) < 0.05f && !missArm,
           "RwWorldStreamer::raycastWorldSegment detects Spring Arm obstacle at exact 2.0m and clears unobstructed path");
 
+    // 5c. Collision sol en vol (maxStepUp=0.12m) ne téléporte jamais vers un toit/corniche +0.60m au-dessus
+    float roofZ = 0.0f;
+    const bool airGrabRoof = streamer.queryGroundHeight(nearCopies, 2496.0f, -1685.0f, 12.9f, roofZ, 0.12f, false);
+    const bool stepUpCurb = streamer.queryGroundHeight(nearCopies, 2496.0f, -1685.0f, 13.15f, roofZ, 0.48f, false);
+    check(!airGrabRoof && stepUpCurb && std::fabs(roofZ - 13.5f) < 0.05f,
+          "RwWorldStreamer::queryGroundHeight rejects overhanging roof mid-jump (0.12m) while climbing 0.35m curb");
+
+    // 5d. Capsule 3D anti-traversée de mur + glissement diagonal + arête de pilier (quad pivoté 90° autour de X -> mur Y=-1686, Z in [13.5..15.5])
+    {
+        mta_port::rw::RwMapInstance wallInst = nearCopies[0];
+        wallInst.rotX = -0.70710678f;  // conjugué dans buildInstanceRotation3x3 -> +90° autour de X (local +Y -> world +Z)
+        wallInst.rotY = 0.0f;
+        wallInst.rotZ = 0.0f;
+        wallInst.rotW = 0.70710678f;
+        std::vector<mta_port::rw::RwMapInstance> wallList = {wallInst};
+
+        // 1) Sprint direct contre un mur fin : zéro tunneling, arrêt à distance >= radius (0.38m)
+        float rx = 0.0f, ry = 0.0f;
+        const bool hitDirect = streamer.resolveHorizontalCapsuleMove(
+            wallList, 2496.0f, -1686.60f, 13.5f, 2496.0f, -1685.40f, 0.38f, rx, ry);
+        check(hitDirect && ry <= -1686.36f,
+              "resolveHorizontalCapsuleMove blocks sprint directly into thin vertical wall without tunneling");
+
+        // 2) Glissement fluide diagonal le long de la façade
+        float sx = 0.0f, sy = 0.0f;
+        const bool hitSlide = streamer.resolveHorizontalCapsuleMove(
+            wallList, 2495.50f, -1686.50f, 13.5f, 2496.20f, -1685.90f, 0.38f, sx, sy);
+        check(hitSlide && sx > 2496.05f && sy <= -1686.36f,
+              "resolveHorizontalCapsuleMove slides smoothly along wall tangent while preserving wall clearance");
+
+        // 3) Arête / coin de pilier à (2495.0, -1686.0) : empêche l'épaule d'entrer dans le pilier
+        float cx = 0.0f, cy = 0.0f;
+        const bool hitCorner = streamer.resolveHorizontalCapsuleMove(
+            wallList, 2494.82f, -1686.55f, 13.5f, 2494.82f, -1686.05f, 0.38f, cx, cy);
+        const float cornerDist = std::hypot(cx - 2495.0f, cy - (-1686.0f));
+        check(hitCorner && cornerDist >= 0.36f,
+              "resolveHorizontalCapsuleMove repels player capsule from sharp pillar edge (no clipping)");
+    }
+
     // 6. Filtrage TOBJ jour/nuit (timeOn=22, timeOff=5 masqué à midi, actif à 23h)
     mta_port::rw::IdeIplWorld tobjWorld;
     tobjWorld.parseIdeText("tobj\n9094, day_lights, txd, 225, 132, 5, 22\n9095, night_lights, txd, 400, 132, 22, 5\nend\n");
@@ -874,6 +913,13 @@ void testRenderWareParsersAndStreamer() {
         check(okSkin && skinned.size() == 1u &&
                   std::fabs(skinned[0].py) < 1e-3f && std::fabs(skinned[0].pz - 0.25f) < 1e-3f,
               "evaluateSkinnedMesh interpolated root Z bob (+0.25m) while stripping horizontal root motion");
+
+        std::vector<mta_port::rw::RwVertex> jumpSkinned;
+        const bool okJumpSkin = mta_port::rw::evaluateSkinnedMesh(
+            pedMesh, clip, 2.5f, true, jumpSkinned, false, true);
+        check(okJumpSkin && jumpSkinned.size() == 1u &&
+                  std::fabs(jumpSkinned[0].py) < 1e-3f && std::fabs(jumpSkinned[0].pz) < 1e-3f,
+              "evaluateSkinnedMesh clamps non-looping jump clip and strips vertical root motion");
     }
 
     streamer.unmount();

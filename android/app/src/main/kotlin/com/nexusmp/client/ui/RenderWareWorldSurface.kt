@@ -417,7 +417,9 @@ private fun ContextualInteractButton(
     onOpenRadial: (SyncedEntityUi?) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val nearestInteractive = hudState.value.nearestInteractive
+    val nearestInteractive by remember(hudState) {
+        derivedStateOf { hudState.value.nearestInteractive }
+    }
     Row(
         modifier = modifier,
         horizontalArrangement = Arrangement.spacedBy(8.dp)

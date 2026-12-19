@@ -116,7 +116,14 @@ private:
     bool m_isGrounded{false};
     bool m_needsGroundSnap{true};
     bool m_isSprinting{false};
-    bool m_jumpRequested{false};
+    float m_jumpBufferSec{0.0f};
+    float m_coyoteTimerSec{0.0f};
+    float m_airTimeSec{0.0f};
+    float m_landAnimTimerSec{0.0f};
+    float m_lastSafeX{2489.0f};
+    float m_lastSafeY{-1668.0f};
+    float m_lastSafeZ{12.8f};
+    bool m_hasLastSafe{false};
     float m_animTimeSec{0.0f};
     std::string m_activeAnimName{"idle_stance"};
 

@@ -62,9 +62,23 @@ public:
         float x,
         float y,
         float refZ,
-        float& outGroundZ);
+        float& outGroundZ,
+        float maxStepUp = 0.48f,
+        bool allowDiskLoad = true);
 
-    // Raycast horizontal anti-traversée de murs/façades
+    // Résolution de déplacement horizontal par capsule 3D multi-niveaux (glissement fluide + anti-pénétration)
+    bool resolveHorizontalCapsuleMove(
+        const std::vector<RwMapInstance>& nearbyInstances,
+        float fromX,
+        float fromY,
+        float footZ,
+        float desiredX,
+        float desiredY,
+        float radius,
+        float& outX,
+        float& outY) const;
+
+    // Raycast horizontal anti-traversée de murs/façades (conservé pour compatibilité)
     bool isHorizontalMoveBlocked(
         const std::vector<RwMapInstance>& nearbyInstances,
         float fromX,

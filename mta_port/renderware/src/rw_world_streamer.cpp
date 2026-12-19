@@ -403,6 +403,78 @@ bool rayTriangleIntersect(
     return true;
 }
 
+// Point le plus proche sur un triangle 3D (algorithme Voronoi exact d'Ericson — faces, arêtes et sommets)
+void closestPointOnTriangle(
+    float px, float py, float pz,
+    const RwVertex& a,
+    const RwVertex& b,
+    const RwVertex& c,
+    float& qx, float& qy, float& qz) {
+    const float abx = b.px - a.px, aby = b.py - a.py, abz = b.pz - a.pz;
+    const float acx = c.px - a.px, acy = c.py - a.py, acz = c.pz - a.pz;
+    const float apx = px - a.px, apy = py - a.py, apz = pz - a.pz;
+    const float d1 = abx * apx + aby * apy + abz * apz;
+    const float d2 = acx * apx + acy * apy + acz * apz;
+    if (d1 <= 0.0f && d2 <= 0.0f) {
+        qx = a.px; qy = a.py; qz = a.pz;
+        return;
+    }
+
+    const float bpx = px - b.px, bpy = py - b.py, bpz = pz - b.pz;
+    const float d3 = abx * bpx + aby * bpy + abz * bpz;
+    const float d4 = acx * bpx + acy * bpy + acz * bpz;
+    if (d3 >= 0.0f && d4 <= d3) {
+        qx = b.px; qy = b.py; qz = b.pz;
+        return;
+    }
+
+    const float vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
+        const float denom = d1 - d3;
+        const float v = (denom > 1e-8f) ? (d1 / denom) : 0.0f;
+        qx = a.px + v * abx; qy = a.py + v * aby; qz = a.pz + v * abz;
+        return;
+    }
+
+    const float cpx = px - c.px, cpy = py - c.py, cpz = pz - c.pz;
+    const float d5 = abx * cpx + aby * cpy + abz * cpz;
+    const float d6 = acx * cpx + acy * cpy + acz * cpz;
+    if (d6 >= 0.0f && d5 <= d6) {
+        qx = c.px; qy = c.py; qz = c.pz;
+        return;
+    }
+
+    const float vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
+        const float denom = d2 - d6;
+        const float w = (denom > 1e-8f) ? (d2 / denom) : 0.0f;
+        qx = a.px + w * acx; qy = a.py + w * acy; qz = a.pz + w * acz;
+        return;
+    }
+
+    const float va = d3 * d6 - d5 * d4;
+    if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
+        const float denom = (d4 - d3) + (d5 - d6);
+        const float w = (denom > 1e-8f) ? ((d4 - d3) / denom) : 0.0f;
+        qx = b.px + w * (c.px - b.px);
+        qy = b.py + w * (c.py - b.py);
+        qz = b.pz + w * (c.pz - b.pz);
+        return;
+    }
+
+    const float denom = va + vb + vc;
+    if (denom <= 1e-8f) {
+        qx = a.px; qy = a.py; qz = a.pz;
+        return;
+    }
+    const float invDenom = 1.0f / denom;
+    const float v = vb * invDenom;
+    const float w = vc * invDenom;
+    qx = a.px + abx * v + acx * w;
+    qy = a.py + aby * v + acy * w;
+    qz = a.pz + abz * v + acz * w;
+}
+
 }  // namespace
 
 bool RwWorldStreamer::queryGroundHeight(
@@ -410,85 +482,348 @@ bool RwWorldStreamer::queryGroundHeight(
     float x,
     float y,
     float refZ,
-    float& outGroundZ) {
-    constexpr float kRayStartOffset = 1.45f;
-    constexpr float kMaxStepUp = 1.15f;
-    constexpr float kMaxRayDepth = 18.0f;
+    float& outGroundZ,
+    float maxStepUp,
+    bool allowDiskLoad) {
+    const float clampedStepUp = std::clamp(maxStepUp, 0.05f, 6.0f);
+    const float rayOrigZ = refZ + std::max(0.45f, clampedStepUp + 0.18f);
+    constexpr float kMaxRayDepth = 22.0f;
 
-    const float rayOrigZ = refZ + kRayStartOffset;
-    bool found = false;
+    auto probePoint = [&](float px, float py, bool diskFallback, float& bestZ) -> bool {
+        bool found = false;
+        bestZ = -1e9f;
+
+        for (const auto& inst : nearbyInstances) {
+            auto mesh = findCachedMesh(inst.modelNameLower);
+            if (!mesh && diskFallback) {
+                const float pdx = inst.posX - px;
+                const float pdy = inst.posY - py;
+                if (pdx * pdx + pdy * pdy <= 140.0f * 140.0f) {
+                    mesh = loadModelMesh(inst.modelNameLower);
+                }
+            }
+            if (!mesh || mesh->vertices.empty() || mesh->subMeshes.empty()) {
+                continue;
+            }
+
+            float R[9];
+            buildInstanceRotation3x3(inst, R);
+
+            // Broadphase sphère englobante en coordonnées monde (fonctionne aussi pour les très grands bâtiments > 100m)
+            const float wbx = inst.posX + R[0] * mesh->boundCenter[0] + R[3] * mesh->boundCenter[1] + R[6] * mesh->boundCenter[2];
+            const float wby = inst.posY + R[1] * mesh->boundCenter[0] + R[4] * mesh->boundCenter[1] + R[7] * mesh->boundCenter[2];
+            const float rad = mesh->boundRadius + 1.2f;
+            const float bdx = wbx - px;
+            const float bdy = wby - py;
+            if (bdx * bdx + bdy * bdy > rad * rad) {
+                continue;
+            }
+
+            // Transforme origine (px, py, rayOrigZ) et direction (0, 0, -1) dans l'espace local du maillage
+            const float rx = px - inst.posX;
+            const float ry = py - inst.posY;
+            const float rz = rayOrigZ - inst.posZ;
+            const float lox = R[0] * rx + R[1] * ry + R[2] * rz;
+            const float loy = R[3] * rx + R[4] * ry + R[5] * rz;
+            const float loz = R[6] * rx + R[7] * ry + R[8] * rz;
+            const float ldx = -R[2];
+            const float ldy = -R[5];
+            const float ldz = -R[8];
+
+            const auto& verts = mesh->vertices;
+            for (const auto& sm : mesh->subMeshes) {
+                const auto& idx = sm.indices;
+                for (std::size_t i = 0; i + 2u < idx.size(); i += 3u) {
+                    float t = 0.0f, lnx = 0.0f, lny = 0.0f, lnz = 1.0f;
+                    if (!rayTriangleIntersect(
+                            lox, loy, loz, ldx, ldy, ldz,
+                            verts[idx[i]], verts[idx[i + 1u]], verts[idx[i + 2u]],
+                            t, lnx, lny, lnz)) {
+                        continue;
+                    }
+                    if (t > kMaxRayDepth) {
+                        continue;
+                    }
+                    // Normale monde Z : rejette les parois quasi-verticales, accepte sols/trottoirs/escaliers/pentes
+                    const float wnz = R[2] * lnx + R[5] * lny + R[8] * lnz;
+                    if (std::abs(wnz) < 0.60f) {
+                        continue;
+                    }
+                    const float hitZ = rayOrigZ - t;
+                    if (hitZ <= refZ + clampedStepUp && hitZ > bestZ) {
+                        bestZ = hitZ;
+                        found = true;
+                    }
+                }
+            }
+        }
+        return found;
+    };
+
     float bestGroundZ = -1e9f;
+    if (probePoint(x, y, false, bestGroundZ)) {
+        outGroundZ = bestGroundZ;
+        return true;
+    }
+
+    // Résilience aux micro-fissures entre 2 tuiles de route : sonde 4 points périphériques du pied (±16 cm)
+    static constexpr float kFootOffsets[4][2] = {
+        { 0.16f,  0.0f},
+        {-0.16f,  0.0f},
+        { 0.0f,  0.16f},
+        { 0.0f, -0.16f}
+    };
+    bool anyFoot = false;
+    float bestFootZ = -1e9f;
+    for (const auto& off : kFootOffsets) {
+        float gz = -1e9f;
+        if (probePoint(x + off[0], y + off[1], false, gz)) {
+            if (!anyFoot || gz > bestFootZ) {
+                bestFootZ = gz;
+                anyFoot = true;
+            }
+        }
+    }
+    if (anyFoot) {
+        outGroundZ = bestFootZ;
+        return true;
+    }
+
+    // Dernier recours (téléportation / tuile tout juste streamée) : charge les DFF proches depuis le disque
+    if (allowDiskLoad && probePoint(x, y, true, bestGroundZ)) {
+        outGroundZ = bestGroundZ;
+        return true;
+    }
+    return false;
+}
+
+bool RwWorldStreamer::resolveHorizontalCapsuleMove(
+    const std::vector<RwMapInstance>& nearbyInstances,
+    float fromX,
+    float fromY,
+    float footZ,
+    float desiredX,
+    float desiredY,
+    float radius,
+    float& outX,
+    float& outY) const {
+    const float r = std::clamp(radius, 0.18f, 0.85f);
+    const float moveX = desiredX - fromX;
+    const float moveY = desiredY - fromY;
+    const float moveLen = std::sqrt(moveX * moveX + moveY * moveY);
+
+    // 3 sphères empilées couvrant de +0.40m (au-dessus des marches/trottoirs) jusqu'à +1.88m (tête)
+    const float sphereWorldZ[3] = {
+        footZ + 0.78f,
+        footZ + 1.14f,
+        footZ + 1.50f
+    };
+    const float midX = 0.5f * (fromX + desiredX);
+    const float midY = 0.5f * (fromY + desiredY);
+    const float midZ = footZ + 1.14f;
+    const float queryPad = r + 0.5f * moveLen + 1.25f;
+
+    struct ColliderCandidate {
+        const RwMapInstance* inst;
+        std::shared_ptr<const RwMesh> mesh;
+        float R[9];
+    };
+    std::vector<ColliderCandidate> candidates;
+    candidates.reserve(8u);
 
     for (const auto& inst : nearbyInstances) {
-        const float pdx = inst.posX - x;
-        const float pdy = inst.posY - y;
-        if (pdx * pdx + pdy * pdy > 130.0f * 130.0f) {
-            continue;
-        }
-        auto mesh = loadModelMesh(inst.modelNameLower);
+        auto mesh = findCachedMesh(inst.modelNameLower);
         if (!mesh || mesh->vertices.empty() || mesh->subMeshes.empty()) {
             continue;
         }
-
         float R[9];
         buildInstanceRotation3x3(inst, R);
 
-        // Transforme origine (x, y, rayOrigZ) et direction (0, 0, -1) dans l'espace local du maillage
-        const float rx = x - inst.posX;
-        const float ry = y - inst.posY;
-        const float rz = rayOrigZ - inst.posZ;
-        const float lox = R[0] * rx + R[1] * ry + R[2] * rz;
-        const float loy = R[3] * rx + R[4] * ry + R[5] * rz;
-        const float loz = R[6] * rx + R[7] * ry + R[8] * rz;
-        const float ldx = -R[2];
-        const float ldy = -R[5];
-        const float ldz = -R[8];
-
-        // Broadphase sphère englobante (distance du point boundCenter au rayon)
-        const float cx = mesh->boundCenter[0] - lox;
-        const float cy = mesh->boundCenter[1] - loy;
-        const float cz = mesh->boundCenter[2] - loz;
-        const float proj = cx * ldx + cy * ldy + cz * ldz;
-        const float perpX = cx - proj * ldx;
-        const float perpY = cy - proj * ldy;
-        const float perpZ = cz - proj * ldz;
-        const float rad = mesh->boundRadius + 1.0f;
-        if (perpX * perpX + perpY * perpY + perpZ * perpZ > rad * rad) {
+        const float wbx = inst.posX + R[0] * mesh->boundCenter[0] + R[3] * mesh->boundCenter[1] + R[6] * mesh->boundCenter[2];
+        const float wby = inst.posY + R[1] * mesh->boundCenter[0] + R[4] * mesh->boundCenter[1] + R[7] * mesh->boundCenter[2];
+        const float wbz = inst.posZ + R[2] * mesh->boundCenter[0] + R[5] * mesh->boundCenter[1] + R[8] * mesh->boundCenter[2];
+        const float maxR = mesh->boundRadius + queryPad;
+        const float dx = wbx - midX;
+        const float dy = wby - midY;
+        const float dz = wbz - midZ;
+        if (dx * dx + dy * dy + dz * dz > maxR * maxR) {
             continue;
         }
 
-        const auto& verts = mesh->vertices;
-        for (const auto& sm : mesh->subMeshes) {
-            const auto& idx = sm.indices;
-            for (std::size_t i = 0; i + 2u < idx.size(); i += 3u) {
-                float t = 0.0f, lnx = 0.0f, lny = 0.0f, lnz = 1.0f;
-                if (!rayTriangleIntersect(
-                        lox, loy, loz, ldx, ldy, ldz,
-                        verts[idx[i]], verts[idx[i + 1u]], verts[idx[i + 2u]],
-                        t, lnx, lny, lnz)) {
-                    continue;
+        ColliderCandidate cand{};
+        cand.inst = &inst;
+        cand.mesh = std::move(mesh);
+        for (int k = 0; k < 9; ++k) cand.R[k] = R[k];
+        candidates.push_back(std::move(cand));
+    }
+
+    if (candidates.empty()) {
+        outX = desiredX;
+        outY = desiredY;
+        return false;
+    }
+
+    // Sous-découpage anti-tunneling : chaque sous-pas <= 0.14m (< r/2) empêche de traverser un mur fin
+    const int substeps = std::clamp(
+        static_cast<int>(std::ceil(moveLen / 0.14f)), 1, 6);
+    const float subDx = moveX / static_cast<float>(substeps);
+    const float subDy = moveY / static_cast<float>(substeps);
+
+    float curX = fromX;
+    float curY = fromY;
+    bool collided = false;
+    const float rSq = r * r;
+
+    for (int step = 0; step < substeps; ++step) {
+        const float prevStepX = curX;
+        const float prevStepY = curY;
+        curX += subDx;
+        curY += subDy;
+
+        // 2 passes de dépénétration par sous-pas pour résoudre proprement les angles rentrants à 90°
+        for (int iter = 0; iter < 2; ++iter) {
+            bool iterHit = false;
+
+            for (const auto& cand : candidates) {
+                const auto& inst = *cand.inst;
+                const auto& mesh = *cand.mesh;
+                const float* R = cand.R;
+
+                // Transforme les 3 centres de sphères dans l'espace local du maillage
+                float lcx[3], lcy[3], lcz[3];
+                float aabbMinX = 1e9f, aabbMinY = 1e9f, aabbMinZ = 1e9f;
+                float aabbMaxX = -1e9f, aabbMaxY = -1e9f, aabbMaxZ = -1e9f;
+                const float aabbPad = r + 0.30f;
+                for (int s = 0; s < 3; ++s) {
+                    const float rx = curX - inst.posX;
+                    const float ry = curY - inst.posY;
+                    const float rz = sphereWorldZ[s] - inst.posZ;
+                    lcx[s] = R[0] * rx + R[1] * ry + R[2] * rz;
+                    lcy[s] = R[3] * rx + R[4] * ry + R[5] * rz;
+                    lcz[s] = R[6] * rx + R[7] * ry + R[8] * rz;
+                    aabbMinX = std::min(aabbMinX, lcx[s] - aabbPad);
+                    aabbMaxX = std::max(aabbMaxX, lcx[s] + aabbPad);
+                    aabbMinY = std::min(aabbMinY, lcy[s] - aabbPad);
+                    aabbMaxY = std::max(aabbMaxY, lcy[s] + aabbPad);
+                    aabbMinZ = std::min(aabbMinZ, lcz[s] - aabbPad);
+                    aabbMaxZ = std::max(aabbMaxZ, lcz[s] + aabbPad);
                 }
-                if (t > kMaxRayDepth) {
-                    continue;
+
+                const auto& verts = mesh.vertices;
+                for (const auto& sm : mesh.subMeshes) {
+                    const auto& idx = sm.indices;
+                    for (std::size_t i = 0; i + 2u < idx.size(); i += 3u) {
+                        const RwVertex& v0 = verts[idx[i]];
+                        const RwVertex& v1 = verts[idx[i + 1u]];
+                        const RwVertex& v2 = verts[idx[i + 2u]];
+
+                        // Rejet AABB ultra-rapide (>99.5% des triangles éliminés immédiatement)
+                        if (std::max({v0.px, v1.px, v2.px}) < aabbMinX ||
+                            std::min({v0.px, v1.px, v2.px}) > aabbMaxX ||
+                            std::max({v0.py, v1.py, v2.py}) < aabbMinY ||
+                            std::min({v0.py, v1.py, v2.py}) > aabbMaxY ||
+                            std::max({v0.pz, v1.pz, v2.pz}) < aabbMinZ ||
+                            std::min({v0.pz, v1.pz, v2.pz}) > aabbMaxZ) {
+                            continue;
+                        }
+
+                        // Ignore les surfaces praticables (sols/pentes douces/plafonds horizontaux)
+                        const float e1x = v1.px - v0.px, e1y = v1.py - v0.py, e1z = v1.pz - v0.pz;
+                        const float e2x = v2.px - v0.px, e2y = v2.py - v0.py, e2z = v2.pz - v0.pz;
+                        float lnx = e1y * e2z - e1z * e2y;
+                        float lny = e1z * e2x - e1x * e2z;
+                        float lnz = e1x * e2y - e1y * e2x;
+                        const float nlen = std::sqrt(lnx * lnx + lny * lny + lnz * lnz);
+                        if (nlen < 1e-6f) {
+                            continue;
+                        }
+                        lnx /= nlen; lny /= nlen; lnz /= nlen;
+                        const float wnz = R[2] * lnx + R[5] * lny + R[8] * lnz;
+                        if (std::abs(wnz) >= 0.72f) {
+                            continue;
+                        }
+
+                        for (int s = 0; s < 3; ++s) {
+                            float qx = 0.0f, qy = 0.0f, qz = 0.0f;
+                            closestPointOnTriangle(lcx[s], lcy[s], lcz[s], v0, v1, v2, qx, qy, qz);
+                            const float ldx = lcx[s] - qx;
+                            const float ldy = lcy[s] - qy;
+                            const float ldz = lcz[s] - qz;
+                            const float distSq = ldx * ldx + ldy * ldy + ldz * ldz;
+                            if (distSq >= rSq) {
+                                continue;
+                            }
+
+                            // Vecteur de repoussement en espace monde
+                            const float wdx = R[0] * ldx + R[3] * ldy + R[6] * ldz;
+                            const float wdy = R[1] * ldx + R[4] * ldy + R[7] * ldz;
+                            const float wdz = R[2] * ldx + R[5] * ldy + R[8] * ldz;
+                            const float horizSliceR = std::sqrt(std::max(0.0f, rSq - wdz * wdz));
+                            const float horizDist = std::sqrt(wdx * wdx + wdy * wdy);
+
+                            float pushDirX = 0.0f, pushDirY = 0.0f;
+                            float pushMag = 0.0f;
+                            if (horizDist > 1e-4f) {
+                                pushDirX = wdx / horizDist;
+                                pushDirY = wdy / horizDist;
+                                pushMag = (horizSliceR - horizDist) + 0.002f;
+                            } else {
+                                // Fallback sur la normale horizontale du triangle orientée vers prevStep
+                                float wnx = R[0] * lnx + R[3] * lny + R[6] * lnz;
+                                float wny = R[1] * lnx + R[4] * lny + R[7] * lnz;
+                                const float wnLen = std::sqrt(wnx * wnx + wny * wny);
+                                if (wnLen > 1e-4f) {
+                                    wnx /= wnLen; wny /= wnLen;
+                                    const float backDot = wnx * (prevStepX - curX) + wny * (prevStepY - curY);
+                                    if (backDot < 0.0f) { wnx = -wnx; wny = -wny; }
+                                    pushDirX = wnx;
+                                    pushDirY = wny;
+                                    pushMag = horizSliceR + 0.002f;
+                                }
+                            }
+
+                            if (pushMag > 0.0f) {
+                                pushMag = std::min(pushMag, r);
+                                const float pxPush = pushDirX * pushMag;
+                                const float pyPush = pushDirY * pushMag;
+                                curX += pxPush;
+                                curY += pyPush;
+                                // Met à jour les centres locaux pour le reste de la passe
+                                for (int u = 0; u < 3; ++u) {
+                                    const float urx = curX - inst.posX;
+                                    const float ury = curY - inst.posY;
+                                    const float urz = sphereWorldZ[u] - inst.posZ;
+                                    lcx[u] = R[0] * urx + R[1] * ury + R[2] * urz;
+                                    lcy[u] = R[3] * urx + R[4] * ury + R[5] * urz;
+                                    lcz[u] = R[6] * urx + R[7] * ury + R[8] * urz;
+                                }
+                                collided = true;
+                                iterHit = true;
+                            }
+                        }
+                    }
                 }
-                // Normale monde Z : surface praticable (sol, trottoir, escalier, pente douce)
-                const float wnz = R[2] * lnx + R[5] * lny + R[8] * lnz;
-                if (std::abs(wnz) < 0.45f) {
-                    continue;
-                }
-                const float hitZ = rayOrigZ - t;
-                if (hitZ <= refZ + kMaxStepUp && hitZ > bestGroundZ) {
-                    bestGroundZ = hitZ;
-                    found = true;
-                }
+            }
+
+            if (!iterHit) {
+                break;
             }
         }
     }
 
-    if (found) {
-        outGroundZ = bestGroundZ;
+    // Sécurité anti-éjection sur géométrie corrompue : borne le déplacement final autour du segment demandé
+    const float finalDx = curX - fromX;
+    const float finalDy = curY - fromY;
+    const float maxAllowed = moveLen + r + 0.25f;
+    if (finalDx * finalDx + finalDy * finalDy > maxAllowed * maxAllowed) {
+        outX = fromX;
+        outY = fromY;
+        return true;
     }
-    return found;
+
+    outX = curX;
+    outY = curY;
+    return collided;
 }
 
 bool RwWorldStreamer::isHorizontalMoveBlocked(
@@ -499,77 +834,15 @@ bool RwWorldStreamer::isHorizontalMoveBlocked(
     float toX,
     float toY,
     float radius) {
-    const float mx = toX - fromX;
-    const float my = toY - fromY;
-    const float mlen = std::sqrt(mx * mx + my * my);
-    if (mlen < 1e-4f) {
+    float resolvedX = toX;
+    float resolvedY = toY;
+    if (!resolveHorizontalCapsuleMove(
+            nearbyInstances, fromX, fromY, footZ, toX, toY, radius, resolvedX, resolvedY)) {
         return false;
     }
-    const float dirX = mx / mlen;
-    const float dirY = my / mlen;
-    const float maxDist = mlen + radius;
-    const float rayZ = footZ + 0.92f;
-
-    for (const auto& inst : nearbyInstances) {
-        const float pdx = inst.posX - fromX;
-        const float pdy = inst.posY - fromY;
-        if (pdx * pdx + pdy * pdy > 90.0f * 90.0f) {
-            continue;
-        }
-        auto mesh = loadModelMesh(inst.modelNameLower);
-        if (!mesh || mesh->vertices.empty() || mesh->subMeshes.empty()) {
-            continue;
-        }
-
-        float R[9];
-        buildInstanceRotation3x3(inst, R);
-
-        const float rx = fromX - inst.posX;
-        const float ry = fromY - inst.posY;
-        const float rz = rayZ - inst.posZ;
-        const float lox = R[0] * rx + R[1] * ry + R[2] * rz;
-        const float loy = R[3] * rx + R[4] * ry + R[5] * rz;
-        const float loz = R[6] * rx + R[7] * ry + R[8] * rz;
-        const float ldx = R[0] * dirX + R[1] * dirY;
-        const float ldy = R[3] * dirX + R[4] * dirY;
-        const float ldz = R[6] * dirX + R[7] * dirY;
-
-        const float cx = mesh->boundCenter[0] - lox;
-        const float cy = mesh->boundCenter[1] - loy;
-        const float cz = mesh->boundCenter[2] - loz;
-        const float proj = cx * ldx + cy * ldy + cz * ldz;
-        if (proj < -(mesh->boundRadius + 1.0f) || proj > maxDist + mesh->boundRadius + 1.0f) {
-            continue;
-        }
-        const float perpX = cx - proj * ldx;
-        const float perpY = cy - proj * ldy;
-        const float perpZ = cz - proj * ldz;
-        const float rad = mesh->boundRadius + 1.0f;
-        if (perpX * perpX + perpY * perpY + perpZ * perpZ > rad * rad) {
-            continue;
-        }
-
-        const auto& verts = mesh->vertices;
-        for (const auto& sm : mesh->subMeshes) {
-            const auto& idx = sm.indices;
-            for (std::size_t i = 0; i + 2u < idx.size(); i += 3u) {
-                float t = 0.0f, lnx = 0.0f, lny = 0.0f, lnz = 1.0f;
-                if (!rayTriangleIntersect(
-                        lox, loy, loz, ldx, ldy, ldz,
-                        verts[idx[i]], verts[idx[i + 1u]], verts[idx[i + 2u]],
-                        t, lnx, lny, lnz)) {
-                    continue;
-                }
-                if (t <= maxDist) {
-                    const float wnz = R[2] * lnx + R[5] * lny + R[8] * lnz;
-                    if (std::abs(wnz) < 0.45f) {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    return false;
+    const float errX = resolvedX - toX;
+    const float errY = resolvedY - toY;
+    return (errX * errX + errY * errY) > 1e-4f;
 }
 
 bool RwWorldStreamer::raycastWorldSegment(
@@ -589,17 +862,14 @@ bool RwWorldStreamer::raycastWorldSegment(
     const float dirZ = sz / segLen;
     const float midX = 0.5f * (ox + tx);
     const float midY = 0.5f * (oy + ty);
+    const float midZ = 0.5f * (oz + tz);
+    const float halfSeg = 0.5f * segLen;
 
     bool hitAny = false;
     float closestT = segLen;
     constexpr float kMinHitDist = 0.12f;
 
     for (const auto& inst : nearbyInstances) {
-        const float pdx = inst.posX - midX;
-        const float pdy = inst.posY - midY;
-        if (pdx * pdx + pdy * pdy > 95.0f * 95.0f) {
-            continue;
-        }
         // Lecture cache pur (zéro accès disque sur le thread de rendu OpenGL)
         auto mesh = findCachedMesh(inst.modelNameLower);
         if (!mesh || mesh->vertices.empty() || mesh->subMeshes.empty()) {
@@ -608,6 +878,18 @@ bool RwWorldStreamer::raycastWorldSegment(
 
         float R[9];
         buildInstanceRotation3x3(inst, R);
+
+        // Broadphase sphère englobante en espace monde (n'ignore jamais les très grands édifices > 100m)
+        const float wbx = inst.posX + R[0] * mesh->boundCenter[0] + R[3] * mesh->boundCenter[1] + R[6] * mesh->boundCenter[2];
+        const float wby = inst.posY + R[1] * mesh->boundCenter[0] + R[4] * mesh->boundCenter[1] + R[7] * mesh->boundCenter[2];
+        const float wbz = inst.posZ + R[2] * mesh->boundCenter[0] + R[5] * mesh->boundCenter[1] + R[8] * mesh->boundCenter[2];
+        const float broadR = mesh->boundRadius + halfSeg + 1.0f;
+        const float bdx = wbx - midX;
+        const float bdy = wby - midY;
+        const float bdz = wbz - midZ;
+        if (bdx * bdx + bdy * bdy + bdz * bdz > broadR * broadR) {
+            continue;
+        }
 
         const float rx = ox - inst.posX;
         const float ry = oy - inst.posY;
