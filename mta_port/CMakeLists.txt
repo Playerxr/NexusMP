@@ -1,6 +1,6 @@
 # =============================================================================
 # mta_port — Véritable adaptation CMake de upstream/mtasa-blue (GNU GPLv3)
-# Cibles : Linux (x86_64/arm64) et Android NDK (arm64-v8a/x86_64)
+# Cibles : Linux (x86_64/arm64), module drop-in net.so, et Android NDK (arm64-v8a/x86_64)
 # =============================================================================
 
 get_filename_component(NEXUS_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
@@ -11,6 +11,9 @@ if(NOT EXISTS "${MTA_BLUE_DIR}/Shared/sdk/SharedUtil.h")
         "Le sous-module upstream/mtasa-blue est absent ! "
         "Exécutez : git submodule update --init --recursive")
 endif()
+
+# Position-independent code pour permettre l'inclusion dans libmta_android_core.so et net.so
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 # 1. MTA Vendor: Openwall Blowfish/bcrypt (portable C, BF_ASM=0 pour x64 & ARM64)
 add_library(mta_bcrypt STATIC
@@ -92,9 +95,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(mta_shared_logic PRIVATE -w)
 endif()
 
-# 6. Adaptation ISO C++20 à la volée de Client/sdk/game/{CGame.h,CEntity.h} pour GCC/Clang/Android NDK
-#    (Sans modifier le sous-module upstream/mtasa-blue : corrige les 3 forward-declarations
-#     d'enum MSVC-only et __declspec(novtable) pour permettre une compilation ISO C++20 stricte.)
+# 6. Adaptation ISO C++20 à la volée de Client/sdk/game/{CGame,CEntity,CPhysical,CVehicle}.h
+#    (Sans modifier le sous-module upstream/mtasa-blue)
 set(MTA_COMPAT_SDK_DIR "${CMAKE_CURRENT_BINARY_DIR}/compat_sdk")
 file(MAKE_DIRECTORY "${MTA_COMPAT_SDK_DIR}/game")
 
@@ -146,7 +148,35 @@ if(WIN32)
     target_link_libraries(mta_net_open PUBLIC ws2_32)
 endif()
 
-# 8. Couche d'adaptation Android pour Client/sdk/game/CGame.h
+# 8. Module partagé drop-in net.so open-source GPLv3 pour le serveur officiel mta-server64 (Linux)
+if(UNIX AND NOT ANDROID AND NOT NEXUS_ENABLE_SANITIZERS)
+    add_library(mta_open_net_so SHARED
+        net/src/open_net_server_module.cpp
+        net/src/open_server_net.cpp
+        net/src/open_bitstream.cpp
+        net/src/open_net_shared_util_tu.cpp
+    )
+    set_target_properties(mta_open_net_so PROPERTIES
+        PREFIX ""
+        OUTPUT_NAME "net"
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
+    )
+    target_compile_features(mta_open_net_so PRIVATE cxx_std_20)
+    target_include_directories(mta_open_net_so PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/net/include"
+    )
+    target_include_directories(mta_open_net_so SYSTEM PRIVATE
+        "${MTA_BLUE_DIR}/Shared/sdk"
+        "${MTA_BLUE_DIR}/Server/sdk"
+        "${MTA_BLUE_DIR}/vendor"
+    )
+    target_link_libraries(mta_open_net_so PRIVATE mta_bcrypt pthread rt)
+    target_link_options(mta_open_net_so PRIVATE "-Wl,--exclude-libs,ALL")
+    set_source_files_properties(net/src/open_net_shared_util_tu.cpp PROPERTIES COMPILE_OPTIONS "-w")
+endif()
+
+# 9. Couche d'adaptation Android pour Client/sdk/game/CGame.h
 add_library(mta_game_android STATIC
     game_android/src/android_game_backend.cpp
 )
@@ -163,19 +193,59 @@ target_include_directories(mta_game_android SYSTEM PUBLIC
 )
 target_link_libraries(mta_game_android PUBLIC mta_shared_logic mta_net_open mta_xml mta_lua51)
 
-# 8. Suite de tests automatisés du portage réel mtasa-blue
+# 10. Portage réel de upstream/mtasa-blue/Client/mods/deathmatch/logic/
+#     10a) Sources amont non modifiées (CEvents.cpp, CElementArray.cpp)
+add_library(mta_upstream_client_base STATIC
+    "${MTA_BLUE_DIR}/Client/mods/deathmatch/logic/CEvents.cpp"
+    "${MTA_BLUE_DIR}/Client/mods/deathmatch/logic/CElementArray.cpp"
+)
+target_compile_features(mta_upstream_client_base PUBLIC cxx_std_20)
+target_compile_definitions(mta_upstream_client_base PUBLIC SHARED_UTIL_WITH_FAST_HASH_MAP=1)
+target_include_directories(mta_upstream_client_base PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/client_logic/compat_inc"
+)
+target_include_directories(mta_upstream_client_base SYSTEM PUBLIC
+    "${MTA_BLUE_DIR}/Client/mods/deathmatch/logic"
+    "${MTA_BLUE_DIR}/Shared/sdk"
+    "${MTA_BLUE_DIR}/vendor/sparsehash/src"
+    "${MTA_BLUE_DIR}/vendor"
+)
+target_link_libraries(mta_upstream_client_base PUBLIC mta_xml)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(mta_upstream_client_base PRIVATE -w)
+endif()
+
+#     10b) Logique client portable (Arbre d'éléments, Lua 5.1.5, Ressources, Session Protocole MTA)
+add_library(mta_client_logic STATIC
+    client_logic/src/client_element.cpp
+    client_logic/src/client_lua_manager.cpp
+    client_logic/src/client_resource_manager.cpp
+    client_logic/src/mta_client_session.cpp
+)
+target_compile_features(mta_client_logic PUBLIC cxx_std_20)
+target_include_directories(mta_client_logic PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/client_logic/include"
+)
+target_link_libraries(mta_client_logic PUBLIC
+    mta_upstream_client_base
+    mta_game_android
+    mta_shared_logic
+    mta_net_open
+    mta_xml
+    mta_lua51
+)
+
+# 11. Outil CLI d'intégration réelle contre mta-server64 & suite de tests automatisés
 if(NEXUS_BUILD_EXECUTABLES AND NOT ANDROID)
+    add_executable(mta_client_cli tools/mta_client_cli.cpp)
+    target_compile_features(mta_client_cli PRIVATE cxx_std_20)
+    target_link_libraries(mta_client_cli PRIVATE mta_client_logic)
+
     add_executable(mta_port_tests
         tests/mta_port_tests.cpp
         tests/mta_net_server_harness.cpp
     )
     target_compile_features(mta_port_tests PRIVATE cxx_std_20)
-    target_link_libraries(mta_port_tests PRIVATE
-        mta_game_android
-        mta_net_open
-        mta_shared_logic
-        mta_xml
-        mta_lua51
-    )
+    target_link_libraries(mta_port_tests PRIVATE mta_client_logic)
     add_test(NAME MtaBlueRealPortSuite COMMAND mta_port_tests WORKING_DIRECTORY "${NEXUS_REPO_ROOT}")
 endif()

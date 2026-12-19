@@ -5,9 +5,15 @@
 #define MTA_CLIENT 1
 
 #include "mta_port/android_game_backend.hpp"
+#include "mta_port/client_element.hpp"
+#include "mta_port/client_lua_manager.hpp"
+#include "mta_port/client_resource_manager.hpp"
+#include "mta_port/mta_client_session.hpp"
 #include "mta_port/open_bitstream.hpp"
 #include "mta_port/open_client_net.hpp"
 
+#include <CElementArray.h>
+#include <CEvents.h>
 #include <CIdArray.h>
 #include <CMatrix.h>
 #include <CStringName.h>
@@ -32,13 +38,16 @@ extern "C" {
 #include <string>
 #include <thread>
 
-extern "C" CXML* InitXMLInterface(const char* szSaveFlagDirectory);
-
 namespace mta_port::tests {
 unsigned short StartLoopbackMtaServer();
 void PulseLoopbackMtaServer();
 bool VerifyLoopbackMtaServerReceived(unsigned char expectedPktId, unsigned int expectedElemId);
 void StopLoopbackMtaServer();
+
+unsigned short StartProtocolHandshakeServer();
+void PulseProtocolHandshakeServer();
+bool VerifyProtocolHandshakeServer(std::string& outNick, std::string& outCmd);
+void StopProtocolHandshakeServer();
 }  // namespace mta_port::tests
 
 namespace {
@@ -79,7 +88,6 @@ bool OnClientPacket(unsigned char ucPacketID, NetBitStreamInterface& bitStream) 
 }
 
 void testMtaSharedMathAndCore() {
-    // Real upstream/mtasa-blue/Shared/sdk/CVector.h & CMatrix.h
     CVector v(3.0f, 4.0f, 0.0f);
     check(std::fabs(v.Length() - 5.0f) < 1e-4f, "mtasa-blue CVector::Length() == 5.0");
     v.Normalize();
@@ -89,11 +97,9 @@ void testMtaSharedMathAndCore() {
     check(std::fabs(m.vPos.fX - 10.0f) < 1e-4f && std::fabs(m.vPos.fZ - 30.0f) < 1e-4f,
           "mtasa-blue CMatrix position initialization");
 
-    // Real upstream/mtasa-blue/Shared/sdk/SString.h
     SString s("MTA-%d-%s", 170, "Android");
     check(s == "MTA-170-Android", "mtasa-blue SString formatting");
 
-    // Real upstream/mtasa-blue/Shared/mods/deathmatch/logic/CIdArray.cpp
     CIdArray::Initialize();
     int dummyObj = 42;
     const SArrayId arrId = CIdArray::PopUniqueId(&dummyObj, EIdClass::RESOURCE);
@@ -104,7 +110,6 @@ void testMtaSharedMathAndCore() {
     check(CIdArray::FindEntry(arrId, EIdClass::RESOURCE) == nullptr,
           "mtasa-blue CIdArray::PushUniqueId() frees slot");
 
-    // Real upstream/mtasa-blue/Shared/mods/deathmatch/logic/CStringName.cpp (uses MTA Lua 5.1 luaS_hash!)
     CStringName evA("onClientRender");
     CStringName evB("onClientRender");
     CStringName evC("onVehicleEnter");
@@ -113,7 +118,6 @@ void testMtaSharedMathAndCore() {
 }
 
 void testMtaZoneNames() {
-    // Real upstream/mtasa-blue/Shared/mods/deathmatch/logic/CZoneNames.cpp (San Andreas R-Tree)
     CZoneNames zones;
     const CVector groveStreet(2495.0f, -1686.0f, 13.5f);
     const std::string ganton = zones.GetZoneName(groveStreet);
@@ -127,17 +131,14 @@ void testMtaZoneNames() {
 }
 
 void testMtaXmlModule() {
-    // Real upstream/mtasa-blue/Shared/XML/ + vendor/tinyxml2
     CXML* xml = mta_port::game_android::GetProcessXmlInterface();
     check(xml != nullptr, "mtasa-blue Shared/XML InitXMLInterface()");
     if (!xml) return;
 
-    // 1. Parse in-memory XML string
     auto parsed = xml->ParseString("<acl><group name=\"Admin\"><acl name=\"AdminACL\"/></group></acl>");
     check(parsed && parsed->node && parsed->node->GetTagName() == "acl",
           "mtasa-blue CXML::ParseString() parses root <acl>");
 
-    // 2. Parse actual repository acl.xml and resources/core_vehicles/meta.xml on disk
     CXMLFile* aclFile = xml->CreateXML("acl.xml", false, true);
     check(aclFile != nullptr && aclFile->Parse(), "mtasa-blue CXMLFile::Parse('acl.xml')");
     if (aclFile) {
@@ -157,13 +158,11 @@ void testMtaXmlModule() {
 }
 
 void testMtaLua51Vm() {
-    // Real upstream/mtasa-blue/vendor/lua (Lua 5.1.5 VM — signature MTA luaL_newstate(void* mtasaowner))
     lua_State* L = luaL_newstate(nullptr);
-    check(L != nullptr, "mtasa-blue vendor/lua 5.1 luaL_newstate()");
+    check(L != nullptr, "mtasa-blue vendor/lua 5.1 luaL_newstate(nullptr)");
     if (!L) return;
     luaL_openlibs(L);
 
-    // Lua 5.1-specific features relied upon by MTA scripts (unpack, setfenv, loadstring)
     const char* script =
         "local env = { base = 100, unpack = unpack }\n"
         "local fn = loadstring('local a, b = unpack({15, 27}); return base + a + b')\n"
@@ -176,10 +175,9 @@ void testMtaLua51Vm() {
 }
 
 void testMtaSyncStructuresBitStream() {
-    // Real upstream/mtasa-blue/Shared/sdk/net/SyncStructures.h via our GPLv3 OpenNetBitStream
     mta_port::net::OpenNetBitStream bs;
 
-    SPositionSync posOut(false);  // Fixed-point SFloatSync<14, 10> + float Z
+    SPositionSync posOut(false);
     posOut.data.vecPosition = CVector(-1985.375f, 138.625f, 27.6875f);
 
     SPlayerHealthSync healthOut;
@@ -191,7 +189,7 @@ void testMtaSyncStructuresBitStream() {
     SVehicleHealthSync vehHealthOut;
     vehHealthOut.data.fValue = 975.5f;
 
-    SIntegerSync<unsigned int, 13> modelOut(411u);  // Infernus model ID 411
+    SIntegerSync<unsigned int, 13> modelOut(411u);
     const ElementID elemOut(12345u);
 
     bs.Write(&posOut);
@@ -282,9 +280,116 @@ void testOpenNetUdpLoopback() {
     mta_port::tests::StopLoopbackMtaServer();
 }
 
+void testClientLogicEventsElementsAndLua51() {
+    using namespace mta_port::client_logic;
+
+    // 1. Real upstream CElementIDs + CClientEntity hierarchy
+    MtaClientElementManager elems;
+    elems.setRootElementId(ElementID(1u));
+    CClientEntity* local = elems.ensureLocalPlayer(ElementID(42u), "CJ_Android");
+    check(CElementIDs::GetElement(ElementID(1u)) == elems.rootElement(),
+          "upstream CElementIDs resolves root element ID 1");
+    check(CElementIDs::GetElement(ElementID(42u)) == local && local->IsChildOf(elems.rootElement()),
+          "upstream CElementIDs resolves localPlayer ID 42 as child of root");
+
+    // 2. Real upstream CEvents + MtaClientLuaManager (Lua 5.1.5 VM)
+    CZoneNames zones;
+    std::vector<ClientChatLine> capturedChat;
+    MtaClientLuaManager luaMgr(
+        elems, zones,
+        [&](const ClientChatLine& line) { capturedChat.push_back(line); },
+        nullptr);
+
+    CClientEntity* resRoot = elems.createClientElement(eClientEntityType::RESOURCE, "test_client_res", elems.rootElement());
+    MtaClientLuaVm* vm = luaMgr.createResourceVm("test_client_res", resRoot);
+    check(vm != nullptr, "MtaClientLuaManager creates Lua 5.1.5 VM");
+    if (!vm) return;
+
+    std::string err;
+    const char* clientScript = R"(
+        addEvent("onCustomMobileInteraction", true)
+        addEventHandler("onCustomMobileInteraction", root, function(tag)
+            local z = getZoneName(2495, -1686, 13.5, false)
+            local v = createElement("vehicle", "Infernus")
+            setElementPosition(v, 2495, -1686, 13.5)
+            setElementData(v, "zone", z)
+            outputChatBox("LUA51_EVENT:" .. tag .. ":" .. getElementData(v, "zone"), 0, 255, 200)
+        end)
+        addEvent("onCancellableTest", false)
+        addEventHandler("onCancellableTest", root, function()
+            cancelEvent()
+        end)
+        addCommandHandler("hello", function(cmd, who)
+            outputChatBox("LUA51_CMD:" .. cmd .. ":" .. tostring(who), 255, 255, 0)
+        end)
+    )";
+    check(vm->loadScriptString(clientScript, "test_client.lua", err),
+          "Lua 5.1.5 client script loaded cleanly (" + err + ")");
+
+    const bool notCancelled = luaMgr.triggerEvent("onCustomMobileInteraction", local, {"radial_open"});
+    check(notCancelled, "triggerEvent propagation from localPlayer -> root succeeds");
+    check(!capturedChat.empty() && capturedChat.back().text == "LUA51_EVENT:radial_open:Ganton",
+          "Lua 5.1.5 script queried real CZoneNames ('Ganton') and emitted chat");
+
+    const bool cancelResult = luaMgr.triggerEvent("onCancellableTest", local);
+    check(!cancelResult && luaMgr.events().WasEventCancelled(),
+          "upstream CEvents::CancelEvent() / WasEventCancelled() cancels event cleanly");
+
+    check(luaMgr.executeCommand("/hello Android"), "Lua 5.1.5 addCommandHandler('/hello') executed");
+    check(capturedChat.size() >= 2 && capturedChat.back().text == "LUA51_CMD:hello:Android",
+          "Lua 5.1.5 command handler emitted expected chat output");
+}
+
+void testRealMtaProtocolHandshakeE2E() {
+    const unsigned short port = mta_port::tests::StartProtocolHandshakeServer();
+    check(port > 0, "Protocol handshake server bound ephemeral UDP port");
+    if (port == 0) return;
+
+    mta_port::client_logic::MtaClientSession session;
+    check(session.connect("127.0.0.1", port, "AndroidTester"),
+          "MtaClientSession::connect() initiated PACKET_ID_PLAYER_JOIN");
+
+    bool cmdSent = false;
+    bool gotWelcome = false;
+    bool gotCmdReply = false;
+    for (int i = 0; i < 80; ++i) {
+        mta_port::tests::PulseProtocolHandshakeServer();
+        session.pulse();
+        if (session.status() == mta_port::client_logic::MtaSessionStatus::JOINED && !cmdSent) {
+            cmdSent = session.sendCommand("pingmta");
+        }
+        for (const auto& line : session.chatLog()) {
+            if (line.text == "WELCOME:AndroidTester") gotWelcome = true;
+            if (line.text == "CMD_REPLY:pingmta") gotCmdReply = true;
+        }
+        if (gotWelcome && gotCmdReply && session.resourceManager().findByName("nexus_probe") != nullptr) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    std::string srvNick, srvCmd;
+    check(mta_port::tests::VerifyProtocolHandshakeServer(srvNick, srvCmd) &&
+              srvNick == "AndroidTester" && srvCmd == "pingmta",
+          "Server received full 4-step MTA handshake + PACKET_ID_COMMAND('pingmta')");
+    check(session.status() == mta_port::client_logic::MtaSessionStatus::JOINED,
+          "MtaClientSession reached STATUS_JOINED");
+    check(session.serverName() == "Nexus-MTA Test Realm" &&
+              session.localPlayerId().Value() == 42u &&
+              session.rootElementId().Value() == 1u,
+          "MtaClientSession decoded CPlayerJoinCompletePacket (ServerName, PlayerID=42, RootID=1)");
+    check(session.resourceManager().findByName("nexus_probe") != nullptr,
+          "MtaClientSession decoded PACKET_ID_RESOURCE_START ('nexus_probe')");
+    check(gotWelcome && gotCmdReply,
+          "MtaClientSession decoded PACKET_ID_CHAT_ECHO welcome & command reply");
+
+    session.disconnect();
+    mta_port::tests::StopProtocolHandshakeServer();
+}
+
 void testAndroidGameBackendAndDiagnostics() {
     mta_port::game_android::MtaAndroidGameBackend backend;
-    CGame* basePtr = &backend;  // Proves full polymorphism with upstream/mtasa-blue/Client/sdk/game/CGame.h
+    CGame* basePtr = &backend;
     basePtr->Initialize();
     basePtr->SetGravity(0.0085f);
     check(std::fabs(basePtr->GetGravity() - 0.0085f) < 1e-6f,
@@ -318,6 +423,8 @@ int main() {
     testMtaLua51Vm();
     testMtaSyncStructuresBitStream();
     testOpenNetUdpLoopback();
+    testClientLogicEventsElementsAndLua51();
+    testRealMtaProtocolHandshakeE2E();
     testAndroidGameBackendAndDiagnostics();
 
     std::cout << "=== Résultat mta_port_tests : " << (gTestsRun - gTestsFailed)

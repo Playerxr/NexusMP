@@ -1,10 +1,13 @@
 /*****************************************************************************
  *  libmta_android_core.so — Pont JNI Android vers le véritable code source
- *  upstream/mtasa-blue compilé nativement pour arm64-v8a et x86_64 (GPLv3).
+ *  upstream/mtasa-blue compilé nativement pour arm64-v8a et x86_64 (GPLv3) :
+ *    - Diagnostics CGame / Shared/XML / Lua 5.1.5 / CZoneNames / SyncStructures
+ *    - Session réseau protocole réel MTA:SA (MtaClientSession / CEvents / CElementIDs)
  *****************************************************************************/
 #include <jni.h>
 
 #include "mta_port/android_game_backend.hpp"
+#include "mta_port/mta_client_session.hpp"
 
 #include <CVector.h>
 #include <CZoneNames.h>
@@ -23,7 +26,7 @@ namespace {
 
 std::mutex gMtaMutex;
 mta_port::game_android::MtaAndroidGameBackend gGameBackend;
-CZoneNames gZoneNames;
+mta_port::client_logic::MtaClientSession gMtaSession;
 
 std::string jstringToStd(JNIEnv* env, jstring jstr) {
     if (!jstr) return {};
@@ -59,10 +62,62 @@ Java_com_nexusmp_client_bridge_MtaNativeBridge_nativeLookupSanAndreasZone(
     jfloat z) {
     std::lock_guard<std::mutex> lock(gMtaMutex);
     const CVector pos(static_cast<float>(x), static_cast<float>(y), static_cast<float>(z));
-    const char* zone = gZoneNames.GetZoneName(pos);
-    const char* city = gZoneNames.GetCityName(pos);
+    const char* zone = gMtaSession.zones().GetZoneName(pos);
+    const char* city = gMtaSession.zones().GetCityName(pos);
     std::string label = std::string(zone ? zone : "Unknown") + " (" + (city ? city : "Unknown") + ")";
     return env->NewStringUTF(label.c_str());
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_nexusmp_client_bridge_MtaNativeBridge_nativeMtaConnect(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring host,
+    jint port,
+    jstring nick,
+    jstring password) {
+    std::lock_guard<std::mutex> lock(gMtaMutex);
+    const std::string h = jstringToStd(env, host);
+    const std::string n = jstringToStd(env, nick);
+    const std::string p = jstringToStd(env, password);
+    const bool ok = gMtaSession.connect(h, static_cast<unsigned short>(port), n, p);
+    MTA_ANDROID_LOGI("MTA real protocol connect %s:%d -> %s", h.c_str(), static_cast<int>(port), ok ? "OK" : "FAIL");
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_nexusmp_client_bridge_MtaNativeBridge_nativeMtaDisconnect(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lock(gMtaMutex);
+    gMtaSession.disconnect();
+}
+
+JNIEXPORT void JNICALL
+Java_com_nexusmp_client_bridge_MtaNativeBridge_nativeMtaPulse(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lock(gMtaMutex);
+    gMtaSession.pulse();
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_nexusmp_client_bridge_MtaNativeBridge_nativeMtaSendCommand(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring cmd) {
+    std::lock_guard<std::mutex> lock(gMtaMutex);
+    const bool ok = gMtaSession.sendCommand(jstringToStd(env, cmd));
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_nexusmp_client_bridge_MtaNativeBridge_nativeMtaGetSessionSnapshotJson(
+    JNIEnv* env,
+    jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lock(gMtaMutex);
+    const std::string json = gMtaSession.buildSessionSnapshotJson();
+    return env->NewStringUTF(json.c_str());
 }
 
 }  // extern "C"

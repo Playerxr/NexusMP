@@ -15,9 +15,12 @@ using SOCKET = int;
 
 #include <net/CNet.h>
 
+#include "mta_port/open_http_manager.hpp"
+
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <string>
 
 namespace mta_port::net {
@@ -93,11 +96,12 @@ private:
     std::string m_serverHost;
     std::string m_serverHostPort;
     std::string m_localIp{"127.0.0.1"};
-    std::string m_serial{"NEXUS-OPEN-MTA-ARM64-0000000001"};
+    std::string m_serial{"A1B2C3D4E5F60718293A4B5C6D7E8F90"};
     PPACKETHANDLER m_packetHandler{nullptr};
     NetStatistics m_stats{};
     std::array<SPacketStat, 256> m_packetStats{};
     uint32_t m_serverAddrV4{0};
+    OpenHttpDownloadManager m_httpManager;
 };
 
 }  // namespace mta_port::net

@@ -1,16 +1,20 @@
 /*****************************************************************************
  *  mta_port — Implémentation open-source GPLv3 de CNetServer
  *  Conforme à upstream/mtasa-blue/Server/sdk/net/CNetServer.h
- *  Remplace le module binaire fermé net.so pour Linux & Android ARM64.
+ *  Utilisable en bibliothèque statique (tests) ET en module drop-in net.so
+ *  chargé directement par le serveur officiel mta-server64 (core.so/deathmatch.so).
  *****************************************************************************/
 #pragma once
 
 #include <SharedUtil.h>
 #include <net/CNetServer.h>
 
+#include "mta_port/open_http_manager.hpp"
+
 #include <array>
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <string>
 
 namespace mta_port::net {
@@ -20,8 +24,7 @@ public:
     OpenMtaServerNet();
     ~OpenMtaServerNet();
 
-    // Helper for ephemeral port 0 tests
-    unsigned short GetBoundPort() const { return m_boundPort; }
+    unsigned short GetBoundPort() const;
 
     // CNetServer interface (upstream/mtasa-blue/Server/sdk/net/CNetServer.h)
     bool StartNetwork(const char* szIP, unsigned short usServerPort,
@@ -68,11 +71,14 @@ public:
                                    SFixedString<32>& strVersion) override;
     void SetNetOptions(const SNetOptions& options) override;
     void GenerateRandomData(void* pOutData, uint uiLength) override;
+    bool ValidateHttpCacheFileName(const char* szFilename) override;
+    bool IsValidSocket(const NetServerPlayerID& playerID) override;
     void SetMinClientRequirement(const char* szVersion) override;
 
 private:
-    bool sendFrameToPeer(const NetServerPlayerID& peer, const uint8_t* data, std::size_t len);
+    bool sendFrameToPeerLocked(int fd, const NetServerPlayerID& peer, const uint8_t* data, std::size_t len);
 
+    mutable std::mutex m_mutex;
     int m_socket{-1};
     unsigned short m_boundPort{0};
     unsigned short m_maxConnections{64};
@@ -83,6 +89,7 @@ private:
     std::map<NetServerPlayerID, unsigned short> m_clientVersions;
     NetStatistics m_stats{};
     std::array<SPacketStat, 256> m_packetStats{};
+    OpenHttpDownloadManager m_httpManager;
 };
 
 }  // namespace mta_port::net

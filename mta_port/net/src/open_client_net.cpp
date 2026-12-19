@@ -135,8 +135,9 @@ void OpenMtaClientNet::DoPulse() {
         m_packetStats[pktId].iTotalBytes += static_cast<int>(payloadLen);
 
         if (m_packetHandler) {
-            OpenNetBitStream bs(buf + kFrameHeaderBytes, payloadLen, bsVer);
-            m_packetHandler(pktId, bs);
+            auto* bs = new OpenNetBitStream(buf + kFrameHeaderBytes, payloadLen, bsVer);
+            m_packetHandler(pktId, *bs);
+            bs->Release();
         }
     }
 }
@@ -248,7 +249,7 @@ void OpenMtaClientNet::Reset() {
 }
 
 CNetHTTPDownloadManagerInterface* OpenMtaClientNet::GetHTTPDownloadManager(EDownloadModeType) {
-    return nullptr;
+    return &m_httpManager;
 }
 
 void OpenMtaClientNet::SetServerBitStreamVersion(unsigned short usServerBitStreamVersion) {

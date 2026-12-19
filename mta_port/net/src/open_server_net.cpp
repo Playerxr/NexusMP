@@ -1,6 +1,7 @@
 /*****************************************************************************
  *  mta_port — Implémentation open-source GPLv3 de CNetServer
- *  Transport UDP POSIX/Android avec framing MTA ouvert.
+ *  Transport UDP thread-safe compatible avec le thread réseau CNetServerBuffer
+ *  de upstream/mtasa-blue/Server/mods/deathmatch (mta-server64).
  *****************************************************************************/
 #include "mta_port/open_server_net.hpp"
 #include "mta_port/open_bitstream.hpp"
@@ -11,6 +12,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <cstdio>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -23,6 +25,23 @@ constexpr uint8_t kOpenMtaMagic0 = 'M';
 constexpr uint8_t kOpenMtaMagic1 = 'A';
 constexpr std::size_t kFrameHeaderBytes = 7u;
 
+std::string trimFirstBindIp(const char* szIP) {
+    if (!szIP || szIP[0] == '\0') {
+        return {};
+    }
+    std::string s(szIP);
+    const auto comma = s.find(',');
+    if (comma != std::string::npos) {
+        s = s.substr(0, comma);
+    }
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.erase(s.begin());
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    if (s == "auto" || s == "0.0.0.0" || s == "*") {
+        return {};
+    }
+    return s;
+}
+
 }  // namespace
 
 OpenMtaServerNet::OpenMtaServerNet() {
@@ -34,9 +53,15 @@ OpenMtaServerNet::~OpenMtaServerNet() {
     StopNetwork();
 }
 
+unsigned short OpenMtaServerNet::GetBoundPort() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_boundPort;
+}
+
 bool OpenMtaServerNet::StartNetwork(const char* szIP, unsigned short usServerPort,
                                     unsigned int uiAllowedPlayers, const char* szServerName) {
     StopNetwork();
+
     const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) {
         return false;
@@ -53,10 +78,10 @@ bool OpenMtaServerNet::StartNetwork(const char* szIP, unsigned short usServerPor
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(usServerPort);
-    if (szIP && szIP[0] != '\0') {
-        if (::inet_pton(AF_INET, szIP, &addr.sin_addr) != 1) {
-            ::close(fd);
-            return false;
+    const std::string bindIp = trimFirstBindIp(szIP);
+    if (!bindIp.empty()) {
+        if (::inet_pton(AF_INET, bindIp.c_str(), &addr.sin_addr) != 1) {
+            addr.sin_addr.s_addr = htonl(INADDR_ANY);
         }
     } else {
         addr.sin_addr.s_addr = htonl(INADDR_ANY);
@@ -67,39 +92,53 @@ bool OpenMtaServerNet::StartNetwork(const char* szIP, unsigned short usServerPor
         return false;
     }
 
+    unsigned short boundPort = usServerPort;
     sockaddr_in bound{};
     socklen_t boundLen = sizeof(bound);
     if (::getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &boundLen) == 0) {
-        m_boundPort = ntohs(bound.sin_port);
-    } else {
-        m_boundPort = usServerPort;
+        boundPort = ntohs(bound.sin_port);
     }
 
+    std::lock_guard<std::mutex> lock(m_mutex);
     m_socket = fd;
+    m_boundPort = boundPort;
     m_maxConnections = static_cast<unsigned short>(uiAllowedPlayers);
     m_serverName = szServerName ? szServerName : "MTA OpenNet Server";
     return true;
 }
 
 void OpenMtaServerNet::StopNetwork() {
-    if (m_socket >= 0) {
-        ::close(m_socket);
+    int fdToClose = -1;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        fdToClose = m_socket;
         m_socket = -1;
+        m_boundPort = 0;
+        m_clientVersions.clear();
     }
-    m_boundPort = 0;
-    m_clientVersions.clear();
+    if (fdToClose >= 0) {
+        ::close(fdToClose);
+    }
 }
 
 void OpenMtaServerNet::DoPulse() {
-    if (m_socket < 0) {
+    int fd = -1;
+    PPACKETHANDLER handler = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        fd = m_socket;
+        handler = m_packetHandler;
+    }
+    if (fd < 0) {
         return;
     }
+
     uint8_t buf[65536];
     for (int i = 0; i < 64; ++i) {
         sockaddr_in from{};
         socklen_t fromLen = sizeof(from);
         const ssize_t n = ::recvfrom(
-            m_socket, buf, sizeof(buf), 0,
+            fd, buf, sizeof(buf), 0,
             reinterpret_cast<sockaddr*>(&from), &fromLen);
         if (n <= 0) {
             break;
@@ -122,30 +161,41 @@ void OpenMtaServerNet::DoPulse() {
         const NetServerPlayerID peer(
             static_cast<unsigned long>(from.sin_addr.s_addr),
             ntohs(from.sin_port));
-        m_clientVersions[peer] = bsVer;
 
-        m_stats.bytesReceived += static_cast<unsigned long long>(n);
-        m_stats.packetsReceived += 1;
-        m_packetStats[pktId].iCount += 1;
-        m_packetStats[pktId].iTotalBytes += static_cast<int>(payloadLen);
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_clientVersions.find(peer) == m_clientVersions.end()) {
+                m_clientVersions[peer] = bsVer;
+            }
+            m_stats.bytesReceived += static_cast<unsigned long long>(n);
+            m_stats.packetsReceived += 1;
+            m_packetStats[pktId].iCount += 1;
+            m_packetStats[pktId].iTotalBytes += static_cast<int>(payloadLen);
+            handler = m_packetHandler;
+        }
 
-        if (m_packetHandler) {
-            OpenNetBitStream bs(buf + kFrameHeaderBytes, payloadLen, bsVer);
+        if (handler) {
+            // IMPORTANT : allocation sur le tas (CRefCountable) car CNetServerBuffer::ProcessPacket
+            // appelle BitStream->AddRef() et transfère le pointeur au thread jeu principal !
+            auto* bs = new OpenNetBitStream(buf + kFrameHeaderBytes, payloadLen, bsVer);
             auto* extra = new SNetExtraInfo();
             extra->m_bHasPing = true;
             extra->m_uiPing = 1;
-            m_packetHandler(pktId, peer, &bs, extra);
+            handler(pktId, peer, bs, extra);
+            bs->Release();
             extra->Release();
         }
     }
 }
 
 void OpenMtaServerNet::RegisterPacketHandler(PPACKETHANDLER pfnPacketHandler) {
+    std::lock_guard<std::mutex> lock(m_mutex);
     m_packetHandler = pfnPacketHandler;
 }
 
 bool OpenMtaServerNet::GetNetworkStatistics(NetStatistics* pDest, const NetServerPlayerID&) {
     if (!pDest) return false;
+    std::lock_guard<std::mutex> lock(m_mutex);
     *pDest = m_stats;
     return true;
 }
@@ -156,6 +206,7 @@ const SPacketStat* OpenMtaServerNet::GetPacketStats() {
 
 bool OpenMtaServerNet::GetBandwidthStatistics(SBandwidthStatistics* pDest) {
     if (!pDest) return false;
+    std::lock_guard<std::mutex> lock(m_mutex);
     *pDest = SBandwidthStatistics{};
     pDest->llOutgoingUDPByteCount = static_cast<long long>(m_stats.bytesSent);
     pDest->llIncomingUDPByteCount = static_cast<long long>(m_stats.bytesReceived);
@@ -182,7 +233,10 @@ bool OpenMtaServerNet::GetSyncThreadStatistics(SSyncThreadStatistics* pDest, boo
 
 NetBitStreamInterface* OpenMtaServerNet::AllocateNetServerBitStream(
     unsigned short usBitStreamVersion, const void* pData, uint uiDataSize, bool /*bCopyData*/) {
-    return new OpenNetBitStream(pData, uiDataSize, usBitStreamVersion);
+    const unsigned short ver = (usBitStreamVersion == 0)
+        ? static_cast<unsigned short>(eBitStreamVersion::Latest)
+        : usBitStreamVersion;
+    return new OpenNetBitStream(pData, uiDataSize, ver);
 }
 
 void OpenMtaServerNet::DeallocateNetServerBitStream(NetBitStreamInterface* bitStream) {
@@ -191,13 +245,13 @@ void OpenMtaServerNet::DeallocateNetServerBitStream(NetBitStreamInterface* bitSt
     }
 }
 
-bool OpenMtaServerNet::sendFrameToPeer(const NetServerPlayerID& peer, const uint8_t* data, std::size_t len) {
+bool OpenMtaServerNet::sendFrameToPeerLocked(int fd, const NetServerPlayerID& peer, const uint8_t* data, std::size_t len) {
     sockaddr_in dst{};
     dst.sin_family = AF_INET;
     dst.sin_addr.s_addr = static_cast<in_addr_t>(peer.GetBinaryAddress());
     dst.sin_port = htons(peer.GetPort());
     const ssize_t sent = ::sendto(
-        m_socket, data, len, 0,
+        fd, data, len, 0,
         reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
     if (sent < 0) return false;
     m_stats.bytesSent += static_cast<unsigned long long>(sent);
@@ -208,7 +262,7 @@ bool OpenMtaServerNet::sendFrameToPeer(const NetServerPlayerID& peer, const uint
 bool OpenMtaServerNet::SendPacket(unsigned char ucPacketID, const NetServerPlayerID& playerID,
                                   NetBitStreamInterface* bitStream, bool bBroadcast,
                                   NetServerPacketPriority, NetServerPacketReliability, ePacketOrdering) {
-    if (m_socket < 0 || !bitStream) {
+    if (!bitStream) {
         return false;
     }
     const int payloadLen = bitStream->GetNumberOfBytesUsed();
@@ -228,16 +282,20 @@ bool OpenMtaServerNet::SendPacket(unsigned char ucPacketID, const NetServerPlaye
         std::memcpy(frame.data() + kFrameHeaderBytes, bitStream->GetData(), static_cast<std::size_t>(payloadLen));
     }
 
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_socket < 0) {
+        return false;
+    }
     if (bBroadcast) {
         bool anyOk = false;
         for (const auto& entry : m_clientVersions) {
             if (entry.first != playerID) {
-                anyOk = sendFrameToPeer(entry.first, frame.data(), frame.size()) || anyOk;
+                anyOk = sendFrameToPeerLocked(m_socket, entry.first, frame.data(), frame.size()) || anyOk;
             }
         }
         return anyOk;
     }
-    return sendFrameToPeer(playerID, frame.data(), frame.size());
+    return sendFrameToPeerLocked(m_socket, playerID, frame.data(), frame.size());
 }
 
 void OpenMtaServerNet::GetPlayerIP(const NetServerPlayerID& playerID, char strIP[22], unsigned short* usPort) {
@@ -252,26 +310,31 @@ void OpenMtaServerNet::GetPlayerIP(const NetServerPlayerID& playerID, char strIP
 }
 
 void OpenMtaServerNet::Kick(const NetServerPlayerID& PlayerID) {
+    std::lock_guard<std::mutex> lock(m_mutex);
     m_clientVersions.erase(PlayerID);
 }
 
 void OpenMtaServerNet::SetPassword(const char* szPassword) {
+    std::lock_guard<std::mutex> lock(m_mutex);
     m_password = szPassword ? szPassword : "";
 }
 
 void OpenMtaServerNet::SetMaximumIncomingConnections(unsigned short numberAllowed) {
+    std::lock_guard<std::mutex> lock(m_mutex);
     m_maxConnections = numberAllowed;
 }
 
 CNetHTTPDownloadManagerInterface* OpenMtaServerNet::GetHTTPDownloadManager(EDownloadModeType) {
-    return nullptr;
+    return &m_httpManager;
 }
 
 void OpenMtaServerNet::SetClientBitStreamVersion(const NetServerPlayerID& PlayerID, unsigned short usBitStreamVersion) {
+    std::lock_guard<std::mutex> lock(m_mutex);
     m_clientVersions[PlayerID] = usBitStreamVersion;
 }
 
 void OpenMtaServerNet::ClearClientBitStreamVersion(const NetServerPlayerID& PlayerID) {
+    std::lock_guard<std::mutex> lock(m_mutex);
     m_clientVersions.erase(PlayerID);
 }
 
@@ -283,14 +346,25 @@ void OpenMtaServerNet::GetNetRoute(SFixedString<32>* pstrRoute) {
 bool OpenMtaServerNet::InitServerId(const char*) { return true; }
 void OpenMtaServerNet::ResendModPackets(const NetServerPlayerID&) {}
 void OpenMtaServerNet::ResendACPackets(const NetServerPlayerID&) {}
-void OpenMtaServerNet::GetClientSerialAndVersion(const NetServerPlayerID&,
+
+void OpenMtaServerNet::GetClientSerialAndVersion(const NetServerPlayerID& playerID,
                                                  SFixedString<32>& strSerial,
                                                  SFixedString<64>& strExtra,
                                                  SFixedString<32>& strVersion) {
-    strSerial = "OPEN-MTA-ANDROID";
+    // Génère un serial déterministe 32 caractères hex majuscules conforme à ^[A-F0-9]{32}$
+    // vérifié par Server/mods/deathmatch/logic/CGame.cpp:1902.
+    char hexSerial[33];
+    const uint32_t ip = static_cast<uint32_t>(playerID.GetBinaryAddress());
+    const uint32_t port = static_cast<uint32_t>(playerID.GetPort());
+    std::snprintf(
+        hexSerial, sizeof(hexSerial),
+        "A1B2C3D4%08X%04X5E6F7A8B9C0D",
+        ip, port & 0xFFFFu);
+    strSerial = hexSerial;
     strExtra = "mta_port_open_net";
-    strVersion = "1.7.0-android-port";
+    strVersion = "1.7.0-1.00000.1";
 }
+
 void OpenMtaServerNet::SetNetOptions(const SNetOptions&) {}
 
 void OpenMtaServerNet::GenerateRandomData(void* pOutData, uint uiLength) {
@@ -302,7 +376,17 @@ void OpenMtaServerNet::GenerateRandomData(void* pOutData, uint uiLength) {
     }
 }
 
+bool OpenMtaServerNet::ValidateHttpCacheFileName(const char* szFilename) {
+    return szFilename != nullptr && szFilename[0] != '\0';
+}
+
+bool OpenMtaServerNet::IsValidSocket(const NetServerPlayerID& playerID) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_clientVersions.find(playerID) != m_clientVersions.end();
+}
+
 void OpenMtaServerNet::SetMinClientRequirement(const char* szVersion) {
+    std::lock_guard<std::mutex> lock(m_mutex);
     m_minClientVer = szVersion ? szVersion : "";
 }
 

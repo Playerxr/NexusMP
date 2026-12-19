@@ -44,12 +44,124 @@ jobs:
           test -f Bin/server/x64/xmll.so || { echo "::error::xmll.so absent"; exit 1; }
           test -f Bin/server/x64/deathmatch.so || { echo "::error::deathmatch.so absent"; exit 1; }
 
-      - name: "Empaqueter les binaires du serveur officiel mtasa-blue (.tar.gz + SHA-256)"
+      - name: "Compiler le module drop-in open-source net.so (GPLv3) et mta_client_cli"
         shell: bash
         run: |
           set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build libncursesw6
+          cmake -S . -B build-e2e -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DNEXUS_BUILD_EXECUTABLES=ON \
+            -DCMAKE_CXX_FLAGS="-Wall -Wextra"
+          cmake --build build-e2e --target mta_open_net_so mta_client_cli -j"$(nproc)"
+          echo "=== Symboles exportés par net.so (GPLv3) ==="
+          nm -D --defined-only build-e2e/mta_port/net.so
+
+      - name: "Test E2E en direct : boot réel de mta-server64 + net.so et connexion UDP client MTA"
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRV_DIR="${GITHUB_WORKSPACE}/e2e-mta-server"
+          rm -rf "${SRV_DIR}"
+          cp -r upstream/mtasa-blue/Bin/server "${SRV_DIR}"
+          cp build-e2e/mta_port/net.so "${SRV_DIR}/x64/net.so"
+          mkdir -p "${SRV_DIR}/mods/deathmatch/resources/nexus_e2e_probe"
+
+          cat > "${SRV_DIR}/mods/deathmatch/mtaserver.conf" <<'EOF'
+          <config>
+              <servername>NexusMP Official MTA:SA E2E Server</servername>
+              <serverip>127.0.0.1</serverip>
+              <serverport>22003</serverport>
+              <maxplayers>32</maxplayers>
+              <httpserver>0</httpserver>
+              <ase>0</ase>
+              <donotbroadcastlan>1</donotbroadcastlan>
+              <minclientversion_auto_update>0</minclientversion_auto_update>
+              <acl>acl.xml</acl>
+              <logfile>logs/server.log</logfile>
+              <resource src="nexus_e2e_probe" startup="1" protected="0" />
+          </config>
+          EOF
+
+          cat > "${SRV_DIR}/mods/deathmatch/acl.xml" <<'EOF'
+          <acl>
+              <group name="Everyone">
+                  <acl name="Default"></acl>
+                  <object name="user.*"></object>
+                  <object name="resource.*"></object>
+              </group>
+              <acl name="Default">
+                  <right name="general.ModifyOtherObjects" access="false"></right>
+                  <right name="function.outputChatBox" access="true"></right>
+                  <right name="command.pingmta" access="true"></right>
+              </acl>
+          </acl>
+          EOF
+
+          cat > "${SRV_DIR}/mods/deathmatch/resources/nexus_e2e_probe/meta.xml" <<'EOF'
+          <meta>
+              <info author="NexusMP" name="E2E Probe" version="1.0.0" type="script" />
+              <script src="server.lua" type="server" />
+          </meta>
+          EOF
+
+          cat > "${SRV_DIR}/mods/deathmatch/resources/nexus_e2e_probe/server.lua" <<'EOF'
+          addEventHandler("onPlayerJoin", root, function()
+              outputChatBox("WELCOME_FROM_REAL_MTASA_SERVER:" .. getPlayerName(source), source, 0, 255, 180)
+          end)
+          addCommandHandler("pingmta", function(player)
+              outputChatBox("PONG_FROM_REAL_MTASA_LUA:" .. getPlayerName(player), player, 100, 255, 100)
+          end)
+          EOF
+
+          (cd "${SRV_DIR}" && exec ./mta-server64 -n -u -x > "${SRV_DIR}/mta-server.log" 2>&1) &
+          SRV_PID=$!
+          trap 'kill -TERM "${SRV_PID}" 2>/dev/null || true; wait "${SRV_PID}" 2>/dev/null || true' EXIT
+
+          READY=0
+          for i in $(seq 1 40); do
+            if grep -q "Server started and is ready to accept connections!" "${SRV_DIR}/mta-server.log" 2>/dev/null; then
+              READY=1
+              break
+            fi
+            if ! kill -0 "${SRV_PID}" 2>/dev/null; then
+              echo "::error::mta-server64 s'est arrêté prématurément !"
+              cat "${SRV_DIR}/mta-server.log" || true
+              exit 1
+            fi
+            sleep 0.5
+          done
+
+          if [[ "${READY}" -ne 1 ]]; then
+            echo "::error::mta-server64 n'est pas devenu prêt dans le délai imparti."
+            cat "${SRV_DIR}/mta-server.log" || true
+            exit 1
+          fi
+
+          echo "=== mta-server64 démarré avec notre net.so open-source ! Lancement de mta_client_cli ==="
+          ./build-e2e/mta_port/mta_client_cli \
+            --host 127.0.0.1 \
+            --port 22003 \
+            --nick AndroidPortBot \
+            --cmd pingmta \
+            --expect-resource nexus_e2e_probe \
+            --expect-chat "PONG_FROM_REAL_MTASA_LUA:AndroidPortBot" \
+            --timeout-ms 15000
+
+          kill -TERM "${SRV_PID}" || true
+          wait "${SRV_PID}" || true
+          trap - EXIT
+          echo "=== Journal réel de mta-server64 (upstream/mtasa-blue) ==="
+          cat "${SRV_DIR}/mta-server.log"
+
+      - name: "Empaqueter les binaires du serveur officiel mtasa-blue + net.so GPLv3 (.tar.gz + SHA-256)"
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp build-e2e/mta_port/net.so upstream/mtasa-blue/Bin/server/x64/net.so
           mkdir -p dist/mtasa-official-server
-          tar -czf "dist/mtasa-official-server/mtasa-blue-server-linux-x64-${GITHUB_SHA::8}.tar.gz" \
+          tar -czf "dist/mtasa-official-server/mtasa-blue-server-opennet-linux-x64-${GITHUB_SHA::8}.tar.gz" \
             -C upstream/mtasa-blue/Bin server
           (cd dist/mtasa-official-server && sha256sum *.tar.gz > SHA256SUMS.txt)
           cat dist/mtasa-official-server/SHA256SUMS.txt

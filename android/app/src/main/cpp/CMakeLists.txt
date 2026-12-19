@@ -18,6 +18,7 @@ add_library(mta_android_core SHARED
 )
 target_link_libraries(mta_android_core
     PRIVATE
+        mta_client_logic
         mta_game_android
         mta_net_open
         mta_shared_logic

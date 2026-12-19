@@ -13,6 +13,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -79,6 +80,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        MtaNativeBridge.nativeMtaDisconnect()
         NexusNativeBridge.nativeDisconnect()
         super.onDestroy()
     }
@@ -138,6 +140,47 @@ private fun MtaPortDiagnosticScreen(
     val subTotal = obj?.optInt("cgame_subsystems_total", 44) ?: 44
     val userData = obj?.optJSONObject("user_game_data")
     val userDataReady = userData?.optBoolean("ready", false) ?: false
+
+    // Session protocole réseau MTA:SA réel (PACKET_ID_PLAYER_JOIN -> SERVER_JOINEDGAME)
+    var mtaHost by remember { mutableStateOf("127.0.0.1") }
+    var mtaPortStr by remember { mutableStateOf("22003") }
+    var mtaNick by remember { mutableStateOf("AndroidPlayer") }
+    var mtaCmd by remember { mutableStateOf("pingmta") }
+    var sessionJson by remember { mutableStateOf("{\"status\":\"DISCONNECTED\"}") }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            runCatching {
+                MtaNativeBridge.nativeMtaPulse()
+                sessionJson = MtaNativeBridge.nativeMtaGetSessionSnapshotJson()
+            }
+            delay(50L)
+        }
+    }
+
+    val sess = remember(sessionJson) { runCatching { JSONObject(sessionJson) }.getOrNull() }
+    val sessStatus = sess?.optString("status", "DISCONNECTED") ?: "DISCONNECTED"
+    val sessServerName = sess?.optString("server_name", "") ?: ""
+    val sessLocalId = sess?.optLong("local_player_id", -1L) ?: -1L
+    val sessRootId = sess?.optLong("root_element_id", -1L) ?: -1L
+    val sessPktsRx = sess?.optLong("packets_received", 0L) ?: 0L
+    val sessReason = sess?.optString("disconnect_reason", "") ?: ""
+    val sessResources = remember(sessionJson) {
+        buildList {
+            val arr = sess?.optJSONArray("resources")
+            if (arr != null) {
+                for (i in 0 until arr.length()) add(arr.getJSONObject(i).optString("name"))
+            }
+        }
+    }
+    val sessChat = remember(sessionJson) {
+        buildList {
+            val arr = sess?.optJSONArray("chat")
+            if (arr != null) {
+                for (i in 0 until arr.length()) add(arr.getJSONObject(i).optString("text"))
+            }
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -211,6 +254,111 @@ private fun MtaPortDiagnosticScreen(
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF334155))
                 ) {
                     Text("Tester les prototypes UI mobiles (découplés)", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
+            }
+
+            // Carte de connexion réelle au protocole MTA:SA (mta-server64 + net.so open-source)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xCC111827), RoundedCornerShape(12.dp))
+                    .border(1.dp, Color(0xFF0EA5E9), RoundedCornerShape(12.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Client Protocole Réel MTA:SA (mta-server64 + net.so) — État : $sessStatus",
+                    color = if (sessStatus == "JOINED") Color(0xFF4ADE80) else Color(0xFF38BDF8),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = mtaHost,
+                        onValueChange = { mtaHost = it },
+                        label = { Text("Hôte IP", fontSize = 10.sp) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1.2f)
+                    )
+                    OutlinedTextField(
+                        value = mtaPortStr,
+                        onValueChange = { mtaPortStr = it },
+                        label = { Text("Port", fontSize = 10.sp) },
+                        singleLine = true,
+                        modifier = Modifier.weight(0.7f)
+                    )
+                    OutlinedTextField(
+                        value = mtaNick,
+                        onValueChange = { mtaNick = it },
+                        label = { Text("Pseudo", fontSize = 10.sp) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (sessStatus == "DISCONNECTED") {
+                        Button(
+                            onClick = {
+                                val p = mtaPortStr.toIntOrNull() ?: 22003
+                                MtaNativeBridge.nativeMtaConnect(mtaHost.trim(), p, mtaNick.trim(), "")
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF22C55E))
+                        ) {
+                            Text("Connecter", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                        }
+                    } else {
+                        Button(
+                            onClick = { MtaNativeBridge.nativeMtaDisconnect() },
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444))
+                        ) {
+                            Text("Déconnecter", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                        }
+                    }
+                }
+                Text(
+                    text = "Serveur: '${sessServerName.ifEmpty { "-" }}' • LocalID=$sessLocalId • RootID=$sessRootId • Paquets RX=$sessPktsRx • Ressources: ${if (sessResources.isEmpty()) "-" else sessResources.joinToString()}",
+                    color = Color(0xFFCBD5E1),
+                    fontSize = 11.sp
+                )
+                if (sessReason.isNotBlank()) {
+                    Text(text = sessReason, color = Color(0xFFFCA5A5), fontSize = 11.sp)
+                }
+                if (sessStatus == "JOINED") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = mtaCmd,
+                            onValueChange = { mtaCmd = it },
+                            label = { Text("Commande MTA (PACKET_ID_COMMAND)", fontSize = 10.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = {
+                                if (mtaCmd.isNotBlank()) {
+                                    MtaNativeBridge.nativeMtaSendCommand(mtaCmd)
+                                }
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0EA5E9))
+                        ) {
+                            Text("Envoyer", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                        }
+                    }
+                }
+                if (sessChat.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        sessChat.takeLast(4).forEach { msg ->
+                            Text(text = msg, color = Color(0xFFE2E8F0), fontSize = 11.sp)
+                        }
+                    }
                 }
             }
         }
