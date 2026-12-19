@@ -10,8 +10,6 @@
         <acl name="PoliceACL" />
     </group>
     <group name="Admin">
-        <acl name="Default" />
-        <acl name="PoliceACL" />
         <acl name="AdminACL" />
     </group>
 

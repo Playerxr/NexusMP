@@ -64,8 +64,20 @@ core::Status AclLoader::mergeFromXmlFile(const std::string& aclXmlPath, core::Pe
             const std::string aclName = refAcl->attr("name");
             const auto it = aclLists.find(aclName);
             if (it == aclLists.end()) continue;
-            role.allowPermissions.insert(role.allowPermissions.end(), it->second.allow.begin(), it->second.allow.end());
-            role.denyPermissions.insert(role.denyPermissions.end(), it->second.deny.begin(), it->second.deny.end());
+            // Later ACL entries in a group override earlier denies (MTA ACL evaluation order)
+            for (const auto& al : it->second.allow) {
+                if (al == "*") {
+                    role.denyPermissions.clear();
+                } else {
+                    role.denyPermissions.erase(
+                        std::remove(role.denyPermissions.begin(), role.denyPermissions.end(), al),
+                        role.denyPermissions.end());
+                }
+                role.allowPermissions.push_back(al);
+            }
+            for (const auto& dn : it->second.deny) {
+                role.denyPermissions.push_back(dn);
+            }
         }
         permissions.defineRole(std::move(role));
     }
