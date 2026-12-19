@@ -453,6 +453,7 @@ void RwGlesWorldRenderer::teleportTo(float x, float y, float z, float yawDeg) {
     m_yawDeg = yawDeg;
     m_pitchDeg = m_thirdPersonMode ? -12.0f : -8.0f;
     m_forceRequery = true;
+    ++m_teleportEpoch;
 }
 
 void RwGlesWorldRenderer::setControlMode(bool thirdPerson) {
@@ -846,8 +847,10 @@ void RwGlesWorldRenderer::onDrawFrame() {
         float landAnimSec = 0.0f;
         float safeX = 0.0f, safeY = 0.0f, safeZ = 0.0f;
         bool hasSafe = false;
+        uint64_t startTeleportEpoch = 0;
         {
             std::lock_guard<std::mutex> lock(m_stateMutex);
+            startTeleportEpoch = m_teleportEpoch;
             px = m_playerX;
             py = m_playerY;
             pz = m_playerZ;
@@ -1114,20 +1117,29 @@ void RwGlesWorldRenderer::onDrawFrame() {
 
         {
             std::lock_guard<std::mutex> lock(m_stateMutex);
-            m_playerX = px;
-            m_playerY = py;
-            m_playerZ = pz;
-            m_playerVelZ = velZ;
-            m_playerHeadingDeg = pHeading;
-            m_isGrounded = grounded;
-            m_needsGroundSnap = needSnap;
-            m_coyoteTimerSec = coyoteSec;
-            m_airTimeSec = airSec;
-            m_landAnimTimerSec = landAnimSec;
-            m_lastSafeX = safeX;
-            m_lastSafeY = safeY;
-            m_lastSafeZ = safeZ;
-            m_hasLastSafe = hasSafe;
+            // N'écrase jamais un teleportTo() appelé concurremment par le thread UI pendant la frame
+            if (m_teleportEpoch == startTeleportEpoch) {
+                m_playerX = px;
+                m_playerY = py;
+                m_playerZ = pz;
+                m_playerVelZ = velZ;
+                m_playerHeadingDeg = pHeading;
+                m_isGrounded = grounded;
+                m_needsGroundSnap = needSnap;
+                m_coyoteTimerSec = coyoteSec;
+                m_airTimeSec = airSec;
+                m_landAnimTimerSec = landAnimSec;
+                m_lastSafeX = safeX;
+                m_lastSafeY = safeY;
+                m_lastSafeZ = safeZ;
+                m_hasLastSafe = hasSafe;
+                m_camSpringDist = smoothSpringDist;
+                m_camPivotZ = smoothPivotZ;
+                m_camSpringBlocked = springBlocked;
+                m_camX = cx;
+                m_camY = cy;
+                m_camZ = cz;
+            }
             if (m_activeAnimName != activeAnim) {
                 m_activeAnimName = activeAnim;
                 m_animTimeSec = 0.0f;
@@ -1135,12 +1147,6 @@ void RwGlesWorldRenderer::onDrawFrame() {
                 m_animTimeSec += dt;
             }
             animTime = m_animTimeSec;
-            m_camSpringDist = smoothSpringDist;
-            m_camPivotZ = smoothPivotZ;
-            m_camSpringBlocked = springBlocked;
-            m_camX = cx;
-            m_camY = cy;
-            m_camZ = cz;
         }
     } else {
         std::lock_guard<std::mutex> lock(m_stateMutex);

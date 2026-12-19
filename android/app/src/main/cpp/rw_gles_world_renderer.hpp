@@ -124,6 +124,7 @@ private:
     float m_lastSafeY{-1668.0f};
     float m_lastSafeZ{12.8f};
     bool m_hasLastSafe{false};
+    uint64_t m_teleportEpoch{0};
     float m_animTimeSec{0.0f};
     std::string m_activeAnimName{"idle_stance"};
 
