@@ -44,6 +44,8 @@ int main(int argc, char** argv) {
     }
 
     const auto start = std::chrono::steady_clock::now();
+    bool joinedLogged = false;
+    std::chrono::steady_clock::time_point joinedAt{};
     bool cmdSent = false;
     bool chatMatched = expectChatSubstring.empty();
     bool resMatched = expectResource.empty();
@@ -57,22 +59,33 @@ int main(int argc, char** argv) {
             return 2;
         }
 
-        if (st == mta_port::client_logic::MtaSessionStatus::JOINED && !cmdSent) {
+        if (st == mta_port::client_logic::MtaSessionStatus::JOINED && !joinedLogged) {
             std::cout << "[PASS] Handshake MTA réel complet ! server='" << session.serverName()
                       << "' version='" << session.serverVersionText()
                       << "' localPlayerID=" << session.localPlayerId().Value()
                       << " rootID=" << session.rootElementId().Value() << "\n";
-            if (!cmdToSend.empty()) {
-                std::cout << "[mta_client_cli] Envoi PACKET_ID_COMMAND: '" << cmdToSend << "'\n";
-                session.sendCommand(cmdToSend);
-            }
-            cmdSent = true;
+            joinedLogged = true;
+            joinedAt = std::chrono::steady_clock::now();
         }
 
         if (!resMatched && session.resourceManager().findByName(expectResource) != nullptr) {
             std::cout << "[PASS] Ressource serveur reçue via PACKET_ID_RESOURCE_START: "
                       << expectResource << "\n";
             resMatched = true;
+        }
+
+        // Attendre que InitialDataStream (ressources serveur ou 250ms) soit traité par deathmatch.so
+        // afin que pPlayer->IsJoined() soit garanti vrai avant PACKET_ID_COMMAND.
+        if (joinedLogged && !cmdSent) {
+            const auto sinceJoinMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - joinedAt).count();
+            if (resMatched || sinceJoinMs >= 250) {
+                if (!cmdToSend.empty()) {
+                    std::cout << "[mta_client_cli] Envoi PACKET_ID_COMMAND: '" << cmdToSend << "'\n";
+                    session.sendCommand(cmdToSend);
+                }
+                cmdSent = true;
+            }
         }
 
         if (!chatMatched) {

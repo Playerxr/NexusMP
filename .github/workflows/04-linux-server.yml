@@ -66,7 +66,7 @@ jobs:
           rm -rf "${SRV_DIR}"
           cp -r upstream/mtasa-blue/Bin/server "${SRV_DIR}"
           cp build-e2e/mta_port/net.so "${SRV_DIR}/x64/net.so"
-          mkdir -p "${SRV_DIR}/mods/deathmatch/resources/nexus_e2e_probe"
+          mkdir -p "${SRV_DIR}/mods/deathmatch/resources/nexus_e2e_probe" "${SRV_DIR}/mods/deathmatch/logs"
 
           cat > "${SRV_DIR}/mods/deathmatch/mtaserver.conf" <<'EOF'
           <config>
@@ -75,6 +75,7 @@ jobs:
               <serverport>22003</serverport>
               <maxplayers>32</maxplayers>
               <httpserver>0</httpserver>
+              <httpport>22005</httpport>
               <ase>0</ase>
               <donotbroadcastlan>1</donotbroadcastlan>
               <minclientversion_auto_update>0</minclientversion_auto_update>
@@ -140,6 +141,7 @@ jobs:
           fi
 
           echo "=== mta-server64 démarré avec notre net.so open-source ! Lancement de mta_client_cli ==="
+          CLI_RC=0
           ./build-e2e/mta_port/mta_client_cli \
             --host 127.0.0.1 \
             --port 22003 \
@@ -147,13 +149,14 @@ jobs:
             --cmd pingmta \
             --expect-resource nexus_e2e_probe \
             --expect-chat "PONG_FROM_REAL_MTASA_LUA:AndroidPortBot" \
-            --timeout-ms 15000
+            --timeout-ms 15000 || CLI_RC=$?
 
-          kill -TERM "${SRV_PID}" || true
-          wait "${SRV_PID}" || true
+          kill -TERM "${SRV_PID}" 2>/dev/null || true
+          wait "${SRV_PID}" 2>/dev/null || true
           trap - EXIT
           echo "=== Journal réel de mta-server64 (upstream/mtasa-blue) ==="
-          cat "${SRV_DIR}/mta-server.log"
+          cat "${SRV_DIR}/mta-server.log" || true
+          exit "${CLI_RC}"
 
       - name: "Empaqueter les binaires du serveur officiel mtasa-blue + net.so GPLv3 (.tar.gz + SHA-256)"
         shell: bash
